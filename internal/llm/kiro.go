@@ -24,13 +24,13 @@ const kiroBusyLimit = 5 * time.Minute
 // IDE as one server, since both are the same agent and share that folder. Kiro
 // logs credits, not tokens, so it shows busy or idle and the credits, no speed.
 //
-// shortcut: Kiro CLI V3 (started by default since CLI 3.0.0) and V1 keep their
-// sessions in SQLite ("SQLite database in ~/.kiro/",
-// https://kiro.dev/docs/cli/chat/session-management/; V1 in
-// ~/Library/Application Support/kiro-cli/data.sqlite3), which would need a
-// SQLite driver; only the V2 harness, which Kiro Crew also runs over ACP, and
-// the IDE are read. Upgrade when a SQLite driver is acceptable or V3 exposes
-// its sessions another way (its ACP session/list).
+// shortcut: Kiro CLI V1 keeps its sessions in SQLite
+// (~/Library/Application Support/kiro-cli/data.sqlite3) and is not read, nor is
+// KIRO_HOME. The docs call the V3 store (default since CLI 3.0.0) "SQLite
+// database in ~/.kiro/" (https://kiro.dev/docs/cli/chat/session-management/),
+// but no source documents such a schema, while several third-party readers
+// find V3 writing the sess_* files below, which are read. Confirm on a real
+// Kiro 3.x install and add SQLite only if V3 turns out to use it.
 type kiro struct {
 	// sessionsDir and now are replaced in tests.
 	sessionsDir func() (string, error)
@@ -99,7 +99,9 @@ type kiroCLIMeta struct {
 	} `json:"session_state"`
 }
 
-// Kiro IDE, ~/.kiro/sessions/<workspace hash>/sess_<id>/messages.jsonl
+// Kiro IDE and most likely Kiro CLI V3 (per mxmehl/kiro-cli-history and
+// seanthegeek/doubleagent, unverified on a real install),
+// ~/.kiro/sessions/<workspace hash>/sess_<id>/messages.jsonl
 // (append-only events) and session.json (metadata). Source: parseV2Session and
 // discoverV2Sessions in src/providers/kiro.ts and docs/providers/kiro.md of
 // github.com/getagentseal/codeburn. A turn runs from "turn_start" to
