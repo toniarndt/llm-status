@@ -126,6 +126,7 @@ type kiroModel struct {
 	sessions int
 	idle     time.Duration
 	credits  float64
+	finished time.Duration // duration of the turn that ended last, while idle
 }
 
 func summarize(model Model) kiroModel {
@@ -135,7 +136,7 @@ func summarize(model Model) kiroModel {
 	if len(model.Generations) > 0 {
 		elapsed = model.Generations[0].Elapsed
 	}
-	return kiroModel{model.Name, len(model.Generations), elapsed, model.Sessions, model.Idle, credits}
+	return kiroModel{model.Name, len(model.Generations), elapsed, model.Sessions, model.Idle, credits, model.Finished.Elapsed}
 }
 
 func TestKiroRead(t *testing.T) {
@@ -162,7 +163,7 @@ func TestKiroRead(t *testing.T) {
 				h.cliMeta("c1", "/Users/me/app", "claude-sonnet-4.5", 0.13, 30*time.Second, 30*time.Second)
 			},
 			now:  2 * time.Minute,
-			want: []kiroModel{{name: "app · sonnet-4.5", sessions: 1, idle: 90 * time.Second, credits: 0.13}},
+			want: []kiroModel{{name: "app · sonnet-4.5", sessions: 1, idle: 90 * time.Second, credits: 0.13, finished: 30 * time.Second}},
 		},
 		{
 			name: "cli second turn in flight",
@@ -190,7 +191,7 @@ func TestKiroRead(t *testing.T) {
 				h.ideTurn("i1", 0, time.Minute, 1.25)
 			},
 			now:  3 * time.Minute,
-			want: []kiroModel{{name: "web · opus-4.8", sessions: 1, idle: 2 * time.Minute, credits: 1.25}},
+			want: []kiroModel{{name: "web · opus-4.8", sessions: 1, idle: 2 * time.Minute, credits: 1.25, finished: time.Minute}},
 		},
 		{
 			name: "open turn with a quiet log counts as stopped",
@@ -225,7 +226,7 @@ func TestKiroRead(t *testing.T) {
 			now: 2 * time.Minute,
 			want: []kiroModel{
 				{name: "app · sonnet-4.5", busy: 1, elapsed: time.Minute, sessions: 3, credits: 2.1},
-				{name: "web · opus-4.8", sessions: 1, idle: 90 * time.Second, credits: 1},
+				{name: "web · opus-4.8", sessions: 1, idle: 90 * time.Second, credits: 1, finished: 30 * time.Second},
 			},
 		},
 	}
@@ -242,7 +243,7 @@ func TestKiroRead(t *testing.T) {
 				if got := summarize(model); got != test.want[i] {
 					t.Errorf("model %d = %+v, want %+v", i, got, test.want[i])
 				}
-				for _, generation := range model.Generations {
+				for _, generation := range append(model.Generations, model.Finished) {
 					if generation.Speed != 0 || generation.Tokens != 0 {
 						t.Errorf("generation = %+v, want no speed or tokens", generation)
 					}
@@ -266,7 +267,7 @@ func TestKiroReadTail(t *testing.T) {
 		h.ideEvent("i1", "usage_summary", `,"promptTurnSummaries":[{"usage":0.75}],"executionId":"x1"`, 20*time.Second)
 		h.ideEvent("i1", "turn_end", `,"executionId":"x1"`, 20*time.Second)
 		now = h.at(30 * time.Second)
-		want := kiroModel{name: "web · opus-4.8", sessions: 1, idle: 10 * time.Second, credits: 0.75}
+		want := kiroModel{name: "web · opus-4.8", sessions: 1, idle: 10 * time.Second, credits: 0.75, finished: 20 * time.Second}
 		if got := summarize(readKiro(t, k)[0]); got != want {
 			t.Fatalf("second poll = %+v, want %+v", got, want)
 		}
@@ -292,7 +293,7 @@ func TestKiroReadTail(t *testing.T) {
 		}
 		h.cliMeta("c1", "/Users/me/app", "claude-sonnet-4.5", 0.2, time.Minute, 20*time.Second, time.Minute)
 		now = h.at(70 * time.Second)
-		want := kiroModel{name: "app · sonnet-4.5", sessions: 1, idle: 10 * time.Second, credits: 0.4}
+		want := kiroModel{name: "app · sonnet-4.5", sessions: 1, idle: 10 * time.Second, credits: 0.4, finished: 20 * time.Second}
 		if got := summarize(readKiro(t, k)[0]); got != want {
 			t.Fatalf("third poll = %+v, want %+v", got, want)
 		}

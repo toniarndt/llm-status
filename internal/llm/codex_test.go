@@ -100,6 +100,8 @@ func TestCodexRead(t *testing.T) {
 		wantElapsed time.Duration
 		wantSpeed   float64 // LastSpeed while idle
 		wantIdle    time.Duration
+		// wantFinished is the last turn while idle, with its own speed only.
+		wantFinished Generation
 	}{
 		{
 			name: "completed turn",
@@ -112,6 +114,7 @@ func TestCodexRead(t *testing.T) {
 			},
 			// 400 tokens from the start at 1 s to the end at 5 s.
 			now: 65 * time.Second, wantSpeed: 100, wantIdle: time.Minute,
+			wantFinished: Generation{Elapsed: 4 * time.Second, Speed: 100},
 		},
 		{
 			name: "running turn shows its time",
@@ -137,6 +140,7 @@ func TestCodexRead(t *testing.T) {
 				l.complete(11 * time.Second)
 			},
 			now: 20 * time.Second, wantSpeed: 100, wantIdle: 9 * time.Second,
+			wantFinished: Generation{Elapsed: time.Second},
 		},
 		{
 			name: "aborted turn is not busy",
@@ -149,6 +153,7 @@ func TestCodexRead(t *testing.T) {
 				l.aborted(12 * time.Second)
 			},
 			now: 20 * time.Second, wantSpeed: 100, wantIdle: 8 * time.Second,
+			wantFinished: Generation{Elapsed: 2 * time.Second},
 		},
 		{
 			name: "turn quiet past the busy limit is not busy",
@@ -179,6 +184,9 @@ func TestCodexRead(t *testing.T) {
 			}
 			if model.LastSpeed != test.wantSpeed || model.Idle != test.wantIdle {
 				t.Errorf("speed = %v, idle = %v; want %v, %v", model.LastSpeed, model.Idle, test.wantSpeed, test.wantIdle)
+			}
+			if model.Finished != test.wantFinished {
+				t.Errorf("Finished = %+v, want %+v", model.Finished, test.wantFinished)
 			}
 		})
 	}

@@ -49,9 +49,10 @@ func (l *claudeLog) user(at time.Duration, text string) {
 	l.add(at, `{"type":"user","timestamp":"%s","cwd":"/Users/me/app","message":{"role":"user","content":"`+text+`"}}`)
 }
 
+// assistant appends one line of a response that ends the turn.
 func (l *claudeLog) assistant(at time.Duration, id string, outputTokens int) {
 	l.add(at, `{"type":"assistant","timestamp":"%s","cwd":"/Users/me/app","message":{"id":"`+id+
-		`","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":4,"output_tokens":`+
+		`","model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":4,"output_tokens":`+
 		fmt.Sprint(outputTokens)+`}}}`)
 }
 
@@ -340,7 +341,7 @@ func TestClaudeCodeReadSubagents(t *testing.T) {
 		session  func(*claudeLog)
 		subagent func(*claudeLog)
 		now      time.Duration
-		// wantElapsed is the time of the request in progress; 0 when idle.
+		// wantElapsed is the time of the turn in progress; 0 when idle.
 		wantElapsed time.Duration
 		wantIdle    time.Duration
 		wantSpeed   float64
@@ -350,7 +351,7 @@ func TestClaudeCodeReadSubagents(t *testing.T) {
 			session:     delegate,
 			subagent:    func(l *claudeLog) { l.user(3*time.Second, "task"); l.request(4 * time.Second) },
 			now:         10 * time.Second,
-			wantElapsed: 6 * time.Second,
+			wantElapsed: 10 * time.Second,
 		},
 		{
 			name:    "subagent runs a tool",
@@ -360,7 +361,7 @@ func TestClaudeCodeReadSubagents(t *testing.T) {
 				l.response(12*time.Second, "msg_a", "tool_use", usage)
 			},
 			now:         40 * time.Second,
-			wantElapsed: 30 * time.Second,
+			wantElapsed: 40 * time.Second,
 		},
 		{
 			name:    "session quiet for longer than claudeActiveWindow while its subagent works",
@@ -372,7 +373,7 @@ func TestClaudeCodeReadSubagents(t *testing.T) {
 				l.request(14 * time.Minute)
 			},
 			now:         14*time.Minute + 5*time.Second,
-			wantElapsed: 5 * time.Second,
+			wantElapsed: 14*time.Minute + 5*time.Second,
 		},
 		{
 			name: "background subagent after the session's turn ended",
@@ -419,6 +420,93 @@ func TestClaudeCodeReadSubagents(t *testing.T) {
 				model.LastSpeed != test.wantSpeed || model.Sessions != 1 {
 				t.Errorf("model = %+v, want one session, request for %v, idle %v at %v t/s",
 					model, test.wantElapsed, test.wantIdle, test.wantSpeed)
+			}
+		})
+	}
+}
+
+// While idle, Finished is the turn of the session or subagent that ended last:
+// its duration and its own speed, never that of an older one.
+func TestClaudeCodeReadFinished(t *testing.T) {
+	tests := []struct {
+		name     string
+		session  func(*claudeLog)
+		subagent func(*claudeLog)
+		now      time.Duration
+		want     Generation
+	}{
+		{
+			// The turn from the prompt at 0 s to the last line at 5 s; 400 tokens
+			// from the request at 1 s to that line.
+			name: "long answer over several lines",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.assistant(3*time.Second, "msg_1", 400)
+				l.assistant(5*time.Second, "msg_1", 400)
+			},
+			now:  10 * time.Second,
+			want: Generation{Elapsed: 5 * time.Second, Speed: 100},
+		},
+		{
+			name: "short answer after a long one has no speed",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.assistant(4*time.Second, "msg_1", 400)
+				l.user(10*time.Second, "thanks")
+				l.assistant(12*time.Second, "msg_2", 20)
+			},
+			now:  15 * time.Second,
+			want: Generation{Elapsed: 2 * time.Second},
+		},
+		{
+			name: "request in flight",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.assistant(4*time.Second, "msg_1", 400)
+				l.user(10*time.Second, "next")
+			},
+			now: 15 * time.Second,
+		},
+		{
+			name: "interrupted request",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.assistant(4*time.Second, "msg_1", 400)
+				l.user(10*time.Second, "go on")
+				l.user(11*time.Second, "[Request interrupted by user]")
+			},
+			now:  15 * time.Second,
+			want: Generation{Elapsed: time.Second},
+		},
+		{
+			// A background subagent: the session's turn ended at 2 s, the
+			// subagent's took 400 tokens from its request at 10 s to 12 s.
+			name: "subagent answered last",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "end_turn", `{"input_tokens":4,"output_tokens":20}`)
+			},
+			subagent: func(l *claudeLog) {
+				l.request(10 * time.Second)
+				l.response(12*time.Second, "msg_a", "end_turn", `{"input_tokens":4,"output_tokens":400}`)
+			},
+			now:  15 * time.Second,
+			want: Generation{Elapsed: 2 * time.Second, Speed: 200},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newClaudeLog(t)
+			test.session(session)
+			session.touch(session.last)
+			if test.subagent != nil {
+				subagent := session.subagent()
+				test.subagent(subagent)
+				subagent.touch(subagent.last)
+			}
+			if model := readOne(t, session.reader(session.start.Add(test.now))); model.Finished != test.want {
+				t.Errorf("Finished = %+v, want %+v", model.Finished, test.want)
 			}
 		})
 	}
@@ -478,6 +566,283 @@ func TestClaudeCodeReadContext(t *testing.T) {
 			}
 			if model := readOne(t, session.reader(session.start.Add(10*time.Second))); model.Context != test.want {
 				t.Errorf("Context = %d, want %d", model.Context, test.want)
+			}
+		})
+	}
+}
+
+// A Claude Code turn runs from the user's prompt to the response that does not
+// call a tool, across all its requests and tool calls, like a Codex or Kiro
+// turn: busy, its time so far; once ended, Finished is its whole duration at
+// the model's speed (output tokens over the generation time of its responses).
+func TestClaudeCodeReadTurn(t *testing.T) {
+	const (
+		small = `{"input_tokens":4,"output_tokens":20}`
+		tool  = `{"input_tokens":4,"output_tokens":200}`
+		final = `{"input_tokens":4,"output_tokens":400}`
+	)
+	// The session asks a subagent at 2 s and waits for it.
+	delegate := func(l *claudeLog) {
+		l.user(0, "hello")
+		l.request(time.Second)
+		l.response(2*time.Second, "msg_1", "tool_use", small)
+	}
+	tests := []struct {
+		name     string
+		session  func(*claudeLog)
+		subagent func(*claudeLog)
+		now      time.Duration
+		// wantElapsed is the time of the turn in progress; 0 when idle.
+		wantElapsed  time.Duration
+		wantFinished Generation
+	}{
+		{
+			name: "timer keeps counting across tool calls",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(3*time.Second, "msg_1", "tool_use", tool)
+				l.toolResult(10*time.Second, false)
+				l.request(10 * time.Second)
+			},
+			now:         15 * time.Second,
+			wantElapsed: 15 * time.Second,
+		},
+		{
+			name: "busy while a tool runs",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(3*time.Second, "msg_1", "tool_use", tool)
+			},
+			now:         time.Minute,
+			wantElapsed: time.Minute,
+		},
+		{
+			name: "user message during the turn does not restart it",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(3*time.Second, "msg_1", "tool_use", tool)
+				l.user(5*time.Second, "also check the tests")
+				l.toolResult(8*time.Second, false)
+				l.request(8 * time.Second)
+			},
+			now:         12 * time.Second,
+			wantElapsed: 12 * time.Second,
+		},
+		{
+			// Claude Code may log the request just before the prompt.
+			name: "request before the prompt starts the turn",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "end_turn", small)
+				l.request(20 * time.Second)
+				l.user(21*time.Second, "next")
+			},
+			now:         25 * time.Second,
+			wantElapsed: 5 * time.Second,
+		},
+		{
+			// 200 tokens in 2 s (1 s to 3 s) and 400 in 6 s (10 s to 16 s, over
+			// two lines of one response): 600 tokens in 8 s.
+			name: "end_turn ends the turn",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(3*time.Second, "msg_1", "tool_use", tool)
+				l.toolResult(10*time.Second, false)
+				l.request(10 * time.Second)
+				l.response(12*time.Second, "msg_2", "end_turn", final)
+				l.response(16*time.Second, "msg_2", "end_turn", final)
+			},
+			now:          20 * time.Second,
+			wantFinished: Generation{Elapsed: 16 * time.Second, Speed: 75},
+		},
+		{
+			name: "short turn has no speed",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "end_turn", small)
+			},
+			now:          5 * time.Second,
+			wantFinished: Generation{Elapsed: 2 * time.Second},
+		},
+		{
+			name: "interruption ends the turn",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "tool_use", small)
+				l.user(5*time.Second, "[Request interrupted by user for tool use]")
+			},
+			now:          8 * time.Second,
+			wantFinished: Generation{Elapsed: 5 * time.Second},
+		},
+		{
+			name: "tool that ends the turn",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "tool_use", small)
+				l.toolResult(4*time.Second, true)
+			},
+			now:          6 * time.Second,
+			wantFinished: Generation{Elapsed: 4 * time.Second},
+		},
+		{
+			// Seen when a response is cut off; the interruption that follows
+			// ends the turn.
+			name: "response without a stop reason keeps the turn",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "", small)
+			},
+			now:         5 * time.Second,
+			wantElapsed: 5 * time.Second,
+		},
+		{
+			name: "busy limit counts from the last line",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(4*time.Minute, "msg_1", "tool_use", tool)
+			},
+			now:         8 * time.Minute,
+			wantElapsed: 8 * time.Minute,
+		},
+		{
+			name: "turn quiet for claudeBusyLimit is not busy",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(4*time.Minute, "msg_1", "tool_use", tool)
+			},
+			now: 9 * time.Minute,
+		},
+		{
+			// Claude Code was quit during the turn and resumed later.
+			name: "prompt after a quiet turn starts a new one",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(time.Minute, "msg_1", "tool_use", tool)
+				l.user(7*time.Minute, "hello again")
+			},
+			now:         7*time.Minute + 10*time.Second,
+			wantElapsed: 10 * time.Second,
+		},
+		{
+			name:    "subagent turn keeps the session busy",
+			session: delegate,
+			subagent: func(l *claudeLog) {
+				l.user(3*time.Second, "task")
+				l.request(4 * time.Second)
+				l.response(6*time.Second, "msg_a", "tool_use", tool)
+				l.toolResult(7*time.Second, false)
+				l.request(7 * time.Second)
+			},
+			now:         20 * time.Second,
+			wantElapsed: 20 * time.Second,
+		},
+		{
+			// The subagent's turn: 400 tokens from its request at 4 s to 6 s.
+			name: "subagent turn ended last",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "end_turn", small)
+			},
+			subagent: func(l *claudeLog) {
+				l.user(3*time.Second, "task")
+				l.request(4 * time.Second)
+				l.response(6*time.Second, "msg_a", "end_turn", final)
+			},
+			now:          10 * time.Second,
+			wantFinished: Generation{Elapsed: 3 * time.Second, Speed: 200},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newClaudeLog(t)
+			test.session(session)
+			session.touch(session.last)
+			if test.subagent != nil {
+				subagent := session.subagent()
+				test.subagent(subagent)
+				subagent.touch(subagent.last)
+			}
+			model := readOne(t, session.reader(session.start.Add(test.now)))
+			var elapsed time.Duration
+			if len(model.Generations) == 1 {
+				elapsed = model.Generations[0].Elapsed
+			}
+			if len(model.Generations) > 1 || elapsed != test.wantElapsed || model.Finished != test.wantFinished {
+				t.Errorf("model = %+v, want turn in progress for %v, finished %+v", model, test.wantElapsed, test.wantFinished)
+			}
+		})
+	}
+}
+
+// While a turn runs, the speed of its newest long response is known once that
+// response is done, so the graph can show the model's speed during the turn.
+func TestClaudeCodeReadResponseSpeed(t *testing.T) {
+	const tool = `{"input_tokens":4,"output_tokens":200}`
+	const final = `{"input_tokens":4,"output_tokens":400}`
+	tests := []struct {
+		name     string
+		session  func(*claudeLog)
+		subagent func(*claudeLog)
+		now      time.Duration
+		want     float64
+	}{
+		{
+			// 200 tokens from the request at 1 s to 3 s.
+			name: "response before the tool call",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(3*time.Second, "msg_1", "tool_use", tool)
+				l.toolResult(10*time.Second, false)
+				l.request(10 * time.Second)
+			},
+			now:  15 * time.Second,
+			want: 100,
+		},
+		{
+			name: "response of an earlier turn does not count",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(3*time.Second, "msg_1", "end_turn", final)
+				l.user(20*time.Second, "next")
+				l.request(21 * time.Second)
+			},
+			now:  25 * time.Second,
+			want: 0,
+		},
+		{
+			name: "response of a working subagent",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.request(time.Second)
+				l.response(2*time.Second, "msg_1", "tool_use", `{"input_tokens":4,"output_tokens":20}`)
+			},
+			subagent: func(l *claudeLog) {
+				l.user(3*time.Second, "task")
+				l.request(4 * time.Second)
+				l.response(6*time.Second, "msg_a", "tool_use", tool)
+			},
+			now:  10 * time.Second,
+			want: 100,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newClaudeLog(t)
+			test.session(session)
+			session.touch(session.last)
+			if test.subagent != nil {
+				subagent := session.subagent()
+				test.subagent(subagent)
+				subagent.touch(subagent.last)
+			}
+			model := readOne(t, session.reader(session.start.Add(test.now)))
+			if len(model.Generations) != 1 || model.Generations[0].ResponseSpeed != test.want {
+				t.Errorf("generations = %+v, want one with response speed %v", model.Generations, test.want)
 			}
 		})
 	}

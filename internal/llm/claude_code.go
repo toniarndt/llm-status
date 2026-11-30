@@ -18,11 +18,12 @@ import (
 // logged only when it is done, so a busy session is quiet while it works.
 const claudeActiveWindow = 10 * time.Minute
 
-// claudeBusyLimit ends a request that never got a logged answer.
+// claudeBusyLimit ends a turn whose log has been quiet this long, e.g. because
+// Claude Code was quit during it.
 const claudeBusyLimit = 5 * time.Minute
 
-// claudeMinTokens leaves short answers out of the speed: in them the wait for
-// the first token outweighs the generation.
+// claudeMinTokens leaves short answers and turns out of the speed: in them the
+// wait for the first token outweighs the generation.
 const claudeMinTokens = 100
 
 // errNotRunning marks a server that is installed but not in use.
@@ -32,7 +33,9 @@ var errNotRunning = errors.New("not running")
 // <session>.jsonl) and those of their subagents (<project>/<session>/subagents/
 // agent-<id>.jsonl). It has no live data, but each finished response is logged
 // with its output tokens, so the speed of a response is those tokens divided by
-// the time since its request was sent.
+// the time since its request was sent. Like Codex and Kiro it is timed by turn:
+// from the user's prompt to the response that calls no more tools, so the time
+// keeps counting while tools run.
 type claudeCode struct {
 	// projectsDir and now are replaced in tests.
 	projectsDir func() (string, error)
@@ -58,14 +61,24 @@ type claudeSession struct {
 	offset        int64 // bytes read, up to the last complete line
 	project       string
 	model         string
+	written       time.Time // newest line
 	sent          time.Time // last request
-	responseID    string
-	answered      time.Time        // last line of the latest response
-	speed         float64          // tokens per second of the latest long response
-	measured      time.Time        // when speed was measured
-	contextTokens int              // prompt tokens of the latest response, cached ones included
-	runningTool   bool             // the latest response called a tool whose result is not logged yet
-	subagents     []*claudeSession // of a session: its recently active subagents, as of the last read
+	answered      time.Time // last line of the latest response, interruption or handback
+	speed         float64   // tokens per second of the latest long response
+	measured      time.Time // when speed was measured
+	contextTokens int       // prompt tokens of the latest response, cached ones included
+
+	inTurn          bool      // a turn runs: prompted, not yet answered without a tool call
+	turnStarted     time.Time // start of the running or last turn
+	turnEnded       time.Time // end of the last turn
+	turnTokens      int       // output tokens of the turn's responses
+	turnSeconds     float64   // generation time of the turn's responses
+	responseID      string    // latest response, logged over several lines
+	responseTokens  int       // its share of turnTokens
+	responseSeconds float64   // its share of turnSeconds
+	endResponse     string    // the response that ended the last turn; "" when none did
+
+	subagents []*claudeSession // of a session: its recently active subagents, as of the last read
 }
 
 func (c *claudeCode) read(context.Context) (Server, error) {
@@ -191,28 +204,41 @@ func (s *claudeSession) add(line []byte) {
 	if entry.Cwd != "" {
 		s.project = filepath.Base(entry.Cwd)
 	}
+	s.addEntry(entry)
+	s.written = later(s.written, entry.Timestamp)
+}
+
+func (s *claudeSession) addEntry(entry claudeEntry) {
 	switch entry.Type {
 	case "api-request":
+		// A slash command that reaches the model logs no prompt, and a prompt
+		// may be logged just after its request, so a request starts a turn too.
 		s.sent = later(s.sent, entry.Timestamp)
+		s.startTurn(entry.Timestamp)
 	case "user":
 		var message claudeUserMessage
 		if entry.IsMeta || json.Unmarshal(entry.Message, &message) != nil {
 			return
 		}
-		s.runningTool = false
 		text := messageText(message.Content)
 		switch {
 		case entry.EndsTurn:
 			// The tool ended the turn, like the handback of a subagent.
 			s.answered = later(s.answered, entry.Timestamp)
+			s.endTurn(entry.Timestamp)
 		case strings.HasPrefix(text, "[Request interrupted by user"):
 			// Cancelled: no answer follows, so the session is not busy.
 			s.answered = later(s.answered, entry.Timestamp)
+			s.endTurn(entry.Timestamp)
 		case strings.HasPrefix(text, "<command-name>"), strings.HasPrefix(text, "<local-command-"):
 			// A slash command: a local one (/clear) sends nothing; one that
 			// reaches the model logs an api-request, which counts instead.
 		default:
 			s.sent = later(s.sent, entry.Timestamp)
+			// A tool result has no text and continues the turn.
+			if text != "" {
+				s.startTurn(entry.Timestamp)
+			}
 		}
 	case "assistant":
 		var response claudeResponse
@@ -223,22 +249,72 @@ func (s *claudeSession) add(line []byte) {
 	}
 }
 
+// startTurn starts a turn at a prompt, unless one runs: a message the user
+// sends during a turn joins it. A turn quiet for claudeBusyLimit never ended
+// (Claude Code was quit), so a prompt after it starts a new one.
+func (s *claudeSession) startTurn(at time.Time) {
+	if s.inTurn && at.Sub(s.written) < claudeBusyLimit {
+		return
+	}
+	s.inTurn = true
+	s.turnStarted = at
+	s.turnTokens, s.turnSeconds = 0, 0
+	s.responseTokens, s.responseSeconds = 0, 0
+	s.endResponse = ""
+}
+
+func (s *claudeSession) endTurn(at time.Time) {
+	if !s.inTurn {
+		return
+	}
+	s.inTurn = false
+	s.turnEnded = at
+	s.endResponse = ""
+}
+
 func (s *claudeSession) addResponse(response claudeResponse, at time.Time) {
 	if response.Model != "" {
 		s.model = strings.TrimPrefix(response.Model, "claude-")
 	}
-	s.responseID = response.ID
 	s.answered = later(s.answered, at)
-	s.runningTool = response.StopReason == "tool_use"
 	usage := response.Usage
 	// A response Claude Code makes up itself, like an error, has no usage.
 	if contextTokens := usage.InputTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens; contextTokens > 0 {
 		s.contextTokens = contextTokens
 	}
 	tokens := usage.OutputTokens
-	if seconds := at.Sub(s.sent).Seconds(); tokens >= claudeMinTokens && seconds > 0 {
+	seconds := max(at.Sub(s.sent).Seconds(), 0)
+	if tokens >= claudeMinTokens && seconds > 0 {
 		s.speed = float64(tokens) / seconds
 		s.measured = at
+	}
+	s.addToTurn(response, at, tokens, seconds)
+}
+
+// addToTurn counts a response line into its turn. Each line of a response
+// carries the response's final usage, so a later line replaces the share of
+// the earlier ones; one of the response that ended the turn moves its end.
+// A response without a stop reason was cut off and keeps the turn running;
+// the interruption that follows ends it.
+func (s *claudeSession) addToTurn(response claudeResponse, at time.Time, tokens int, seconds float64) {
+	endsLastTurn := response.ID != "" && response.ID == s.endResponse
+	if !s.inTurn && !endsLastTurn {
+		return
+	}
+	if response.ID != s.responseID {
+		s.responseID = response.ID
+		s.responseTokens, s.responseSeconds = 0, 0
+	}
+	s.turnTokens += tokens - s.responseTokens
+	s.turnSeconds += seconds - s.responseSeconds
+	s.responseTokens, s.responseSeconds = tokens, seconds
+	if endsLastTurn {
+		s.turnEnded = later(s.turnEnded, at)
+		return
+	}
+	if response.StopReason != "" && response.StopReason != "tool_use" {
+		s.endTurn(at)
+		s.endResponse = response.ID
 	}
 }
 
@@ -246,24 +322,30 @@ func (s *claudeSession) name() string {
 	return sessionName(s.project, s.model)
 }
 
-// waiting reports whether the log's latest request waits for its answer.
-func (s *claudeSession) waiting(now time.Time) bool {
-	return s.sent.After(s.answered) && now.Sub(s.sent) < claudeBusyLimit
+// busy reports whether a turn of the log runs and its log is not stale.
+func (s *claudeSession) busy(now time.Time) bool {
+	return s.inTurn && now.Sub(s.written) < claudeBusyLimit
 }
 
-// busySince is when the oldest request still in progress was sent, or zero
-// when the session is idle: its own request waiting for an answer, or one of
-// a subagent, which also counts while the subagent runs a tool, since its
-// parent waits for the subagent's whole turn.
+// busySince is when the oldest turn still in progress started, or zero when
+// the session is idle: its own turn, or one of a subagent. The session's own
+// turn also counts while it is quiet for longer than claudeBusyLimit if a
+// subagent works, as it logs nothing while it waits for the subagent.
 func (s *claudeSession) busySince(now time.Time) time.Time {
 	var since time.Time
-	if s.waiting(now) {
-		since = s.sent
-	}
+	subagentBusy := false
 	for _, subagent := range s.subagents {
-		working := subagent.waiting(now) || subagent.runningTool && now.Sub(subagent.sent) < claudeBusyLimit
-		if working && (since.IsZero() || subagent.sent.Before(since)) {
-			since = subagent.sent
+		if !subagent.busy(now) {
+			continue
+		}
+		subagentBusy = true
+		if since.IsZero() || subagent.turnStarted.Before(since) {
+			since = subagent.turnStarted
+		}
+	}
+	if s.busy(now) || s.inTurn && subagentBusy {
+		if since.IsZero() || s.turnStarted.Before(since) {
+			since = s.turnStarted
 		}
 	}
 	return since
@@ -276,6 +358,50 @@ func (s *claudeSession) lastAnswer() time.Time {
 		answered = later(answered, subagent.answered)
 	}
 	return answered
+}
+
+// lastTurn is the log's last turn once it ended: its duration, and the model's
+// speed in it, output tokens over the generation time of its responses (tool
+// runs left out), or 0 for a short turn.
+func (s *claudeSession) lastTurn() Generation {
+	if s.inTurn || !s.turnEnded.After(s.turnStarted) {
+		return Generation{}
+	}
+	generation := Generation{Elapsed: s.turnEnded.Sub(s.turnStarted)}
+	if s.turnTokens >= claudeMinTokens && s.turnSeconds > 0 {
+		generation.Speed = float64(s.turnTokens) / s.turnSeconds
+	}
+	return generation
+}
+
+// lastFinished is the last turn of the session or of its subagent whose turn
+// ended last.
+func (s *claudeSession) lastFinished() Generation {
+	newest := s
+	for _, subagent := range s.subagents {
+		if subagent.turnEnded.After(newest.turnEnded) {
+			newest = subagent
+		}
+	}
+	return newest.lastTurn()
+}
+
+// responseSpeed is the speed of the newest long response in the running turns
+// of the session and its subagents; 0 when none is measured yet.
+func (s *claudeSession) responseSpeed() float64 {
+	var newest *claudeSession
+	for _, log := range append([]*claudeSession{s}, s.subagents...) {
+		if !log.inTurn || log.measured.Before(log.turnStarted) {
+			continue
+		}
+		if newest == nil || log.measured.After(newest.measured) {
+			newest = log
+		}
+	}
+	if newest == nil {
+		return 0
+	}
+	return newest.speed
 }
 
 // lastSpeed is the speed of the newest long response of the session or its
@@ -291,16 +417,17 @@ func (s *claudeSession) lastSpeed() float64 {
 }
 
 // sessionsStatus shows sessions of one project and model as one model: busy
-// with one request per busy session, otherwise idle since the newest answer
-// and at its speed; with the context size of the session answered last.
+// with one turn per busy session, otherwise idle since the newest answer, with
+// the turn that ended last and the speed of the newest long response; with the
+// context size of the session answered last.
 func sessionsStatus(name string, sessions []*claudeSession, now time.Time) Model {
 	model := Model{Name: name, Sessions: len(sessions)}
 	var newest *claudeSession
 	for _, session := range sessions {
 		if since := session.busySince(now); !since.IsZero() {
-			// The speed of the request in flight is only logged when it is
-			// done, so only its time so far is known.
-			model.Generations = append(model.Generations, Generation{Elapsed: now.Sub(since)})
+			// The turn's speed is only logged once it is done; until then its
+			// time so far and the speed of its newest finished response.
+			model.Generations = append(model.Generations, Generation{Elapsed: now.Sub(since), ResponseSpeed: session.responseSpeed()})
 		}
 		if newest == nil || session.lastAnswer().After(newest.lastAnswer()) {
 			newest = session
@@ -316,6 +443,7 @@ func sessionsStatus(name string, sessions []*claudeSession, now time.Time) Model
 		model.Idle = now.Sub(answered)
 	}
 	model.LastSpeed = newest.lastSpeed()
+	model.Finished = newest.lastFinished()
 	return model
 }
 

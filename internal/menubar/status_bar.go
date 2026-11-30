@@ -112,17 +112,19 @@ static void showStatus(NSDictionary *bar) {
 	[statusItem.button setAccessibilityLabel:[parts componentsJoinedByString:@", "]];
 }
 
-// While the menu is open the item is not redrawn: macOS closes the menu when
-// the item changes its width, which a new value can do (another model, a wider
-// value). The last update waits here and is shown when the menu closes.
+// While the menu is open the item is only redrawn at the same width: macOS
+// closes the menu when the item changes its width, which a new value can do
+// (another model, a wider value). Such an update waits here and is shown when
+// the menu closes; one of the same width, like a timer counting, shows at once.
 static BOOL menuOpen = NO;
 static NSDictionary *pendingBar;
 
 static void updateStatus(NSDictionary *bar) {
-	if (menuOpen) {
+	if (menuOpen && renderStatus(bar).size.width != statusItem.button.image.size.width) {
 		pendingBar = bar;
 		return;
 	}
+	pendingBar = nil;
 	showStatus(bar);
 }
 
@@ -585,7 +587,7 @@ func runStatusBar() {
 	C.runStatusBar()
 }
 
-// statusErrors keeps a failing menu bar update from writing the same error every 2 seconds.
+// statusErrors keeps a failing menu bar update from writing the same error every second.
 var statusErrors errlog.Logger
 
 func setStatus(bar statusBarTexts) {
@@ -605,7 +607,7 @@ const (
 	versionGraphIndex = 1
 )
 
-// graphErrors keeps a failing graph from writing the same error every 2 seconds.
+// graphErrors keeps a failing graph from writing the same error every second.
 var graphErrors [versionGraphIndex + 1]errlog.Logger
 
 func setGraph(index int, graph menuGraph) {

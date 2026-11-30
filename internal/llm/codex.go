@@ -66,6 +66,7 @@ type codexSession struct {
 	outputTokens int64     // session total so far
 	turnTokens   int64     // session total when the last turn started
 	speed        float64   // tokens per second of the latest long turn
+	turnSpeed    float64   // tokens per second of the last turn; 0 when it was short or aborted
 }
 
 func (c *codex) read(context.Context) (Server, error) {
@@ -191,14 +192,17 @@ func (s *codexSession) addEvent(event codexPayload, at time.Time) {
 		}
 	case "turn_aborted":
 		s.finished = later(s.finished, at)
+		s.turnSpeed = 0
 	case "task_complete":
 		s.finished = later(s.finished, at)
 		// shortcut: the turn's duration includes its tool calls, so a turn that
 		// runs commands shows less than the model's speed; per-response timing
 		// would need the request start, which the rollout does not log.
 		tokens := s.outputTokens - s.turnTokens
+		s.turnSpeed = 0
 		if seconds := at.Sub(s.started).Seconds(); tokens >= codexMinTokens && seconds > 0 {
 			s.speed = float64(tokens) / seconds
+			s.turnSpeed = s.speed
 		}
 	}
 }
@@ -207,14 +211,22 @@ func (s *codexSession) name() string {
 	return sessionName(s.project, s.model)
 }
 
+// lastTurn is the session's last turn once it ended: its duration and speed.
+func (s *codexSession) lastTurn() Generation {
+	if !s.finished.After(s.started) {
+		return Generation{}
+	}
+	return Generation{Elapsed: s.finished.Sub(s.started), Speed: s.turnSpeed}
+}
+
 // busy reports whether a turn is running and its log is not stale.
 func (s *codexSession) busy(now time.Time) bool {
 	return s.started.After(s.finished) && now.Sub(s.lastLine) < codexBusyLimit
 }
 
 // codexStatus shows sessions of one project and model as one model: busy with
-// one request per busy session, otherwise idle since the newest turn end and
-// at its speed.
+// one request per busy session, otherwise idle since the newest turn end, with
+// that turn and the speed of the session's latest long turn.
 func codexStatus(name string, sessions []*codexSession, now time.Time) Model {
 	model := Model{Name: name, Sessions: len(sessions)}
 	var newest *codexSession
@@ -235,5 +247,6 @@ func codexStatus(name string, sessions []*codexSession, now time.Time) Model {
 		model.Idle = now.Sub(newest.finished)
 	}
 	model.LastSpeed = newest.speed
+	model.Finished = newest.lastTurn()
 	return model
 }
