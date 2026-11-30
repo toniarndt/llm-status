@@ -1,5 +1,13 @@
+<p align="center">
+  <img src="docs/logo.svg" alt="" width="64">
+</p>
 <h1 align="center">llm-status</h1>
 <p align="center">A small menu bar helper that shows what your local LLMs and Claude Code are busy with.</p>
+<p align="center">
+  <img src="docs/menu-bar.png" alt="Two working models in the menu bar" width="148">
+  <br>
+  <img src="docs/menu.png" alt="The llm-status menu with speed graph, Ollama and Claude Code" width="261">
+</p>
 
 - Each working model in the menu bar: prompt processing with progress (`PP 41% 31K/77K`) or generation with its speed (`GEN 2.5K 65t/s`)
 - Graphs of generation and prompt processing speed over the last two minutes
