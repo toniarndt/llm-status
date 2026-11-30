@@ -127,7 +127,8 @@ func activityRank(model llm.Model) int {
 // "PP 41% 31K/77K" while the model reads a prompt ("PP 1.6K" tokens done when
 // the size is unknown, as with Ollama), "GEN 2.5K 65t/s" with the tokens written
 // so far while it writes ("GEN 2.5K" before the first speed reading; Claude Code
-// knows no tokens yet: "GEN 108t/s", or "GEN –" without a speed), and
+// knows neither tokens nor speed yet, only the request's time so far: "GEN 42s",
+// or "GEN –" without one), and
 // "GEN 2.5K stalled" in yellow when the request has stopped producing tokens.
 func modelActivity(model llm.Model) (string, string) {
 	if len(model.Prefills) > 0 {
@@ -156,13 +157,16 @@ func modelActivity(model llm.Model) (string, string) {
 	case generation.Tokens > 0:
 		// 0 means not measured yet (see requestLine).
 		return text, "green"
+	case generation.Elapsed > 0:
+		return text + " " + formatStall(generation.Elapsed), "green"
 	default:
 		return text + " –", "green"
 	}
 }
 
 // activityReserve is the widest value modelActivity can show for the model:
-// without a token count (Claude Code) "GEN 999t/s", otherwise "GEN 9.9K 999t/s".
+// without a token count (Claude Code, at most "GEN 59s") "GEN 999t/s", otherwise
+// "GEN 9.9K 999t/s".
 // A prompt's progress or a stall may still widen the column.
 func activityReserve(model llm.Model) string {
 	if len(model.Prefills) == 0 && shownGeneration(model.Generations).Tokens == 0 {
@@ -267,19 +271,26 @@ func newLLMGraph(generation, prefill history, status llm.Status) menuGraph {
 	return graph
 }
 
-// modelLines: "Qwen3.8-27B-oQ4e · 16.4 GB · idle 10m", then one line per
-// request: prefill with a progress bar, or generation with its speed.
+// modelLines: "Qwen3.8-27B-oQ4e · 16.4 GB · idle 10m" ("app · opus-5-5 ·
+// ctx 142K · idle 3m" with a Claude Code session's context size), then one line
+// per request: prefill with a progress bar, or generation with its speed.
 func modelLines(model llm.Model) []footerLine {
 	head := plainLine(shortName(model.Name))
 	// A cloud model (Claude Code) takes no memory on this Mac.
 	if model.Size > 0 {
 		head.Parts = append(head.Parts, footerPart{Text: formatGB(model.Size)})
 	}
+	if model.Context > 0 {
+		head.Parts = append(head.Parts, footerPart{Text: "ctx " + formatCount(float64(model.Context))})
+	}
 	if model.LastSpeed > 0 && !model.Busy() {
 		head.Parts = append(head.Parts, footerPart{Text: formatCount(model.LastSpeed) + " t/s"})
 	}
 	if model.Sessions > 1 {
 		head.Parts = append(head.Parts, footerPart{Text: fmt.Sprintf("%d sessions", model.Sessions)})
+	}
+	if model.Credits > 0 {
+		head.Parts = append(head.Parts, footerPart{Text: fmt.Sprintf("%.2f credits", model.Credits)})
 	}
 	switch {
 	case model.Loading:
@@ -335,8 +346,8 @@ func prefillLine(prefill llm.Prefill) footerLine {
 	return line
 }
 
-// generationLine: "  Gen · 412 tok · 65 t/s", or "  Gen · 65 t/s" while the
-// token count is unknown (Claude Code). A stalled request says so in yellow
+// generationLine: "  Gen · 412 tok · 65 t/s", or "  Gen · 42s" with just the
+// request's time so far (Claude Code). A stalled request says so in yellow
 // instead of its speed: "  Gen · 2.5K tok · stalled 1m".
 func generationLine(generation llm.Generation) footerLine {
 	amount := ""
@@ -348,10 +359,14 @@ func generationLine(generation llm.Generation) footerLine {
 		line.Parts = append(line.Parts, footerPart{Text: "stalled " + formatStall(generation.SinceLastToken), Tone: "yellow"})
 		return line
 	}
-	return requestLine("  Gen", amount, generation.Speed)
+	line := requestLine("  Gen", amount, generation.Speed)
+	if generation.Elapsed > 0 {
+		line.Parts = append(line.Parts, footerPart{Text: formatStall(generation.Elapsed)})
+	}
+	return line
 }
 
-// formatStall: "45s", "3m".
+// formatStall: "45s", "3m"; also the time a request has taken so far.
 func formatStall(pause time.Duration) string {
 	if pause < time.Minute {
 		return formatSeconds(pause.Seconds())

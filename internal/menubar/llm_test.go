@@ -48,7 +48,7 @@ func TestLLMBarColumnReserve(t *testing.T) {
 	}{
 		{"writing with a token count", server(llm.Model{Name: "llama3.2:1b", Generations: []llm.Generation{{Tokens: 523, Speed: 174}}}), []string{"GEN 9.9K 999t/s"}},
 		{"reading a prompt", server(llm.Model{Name: "llama3.2:1b", Prefills: []llm.Prefill{{Processed: 1556}}}), []string{"GEN 9.9K 999t/s"}},
-		{"claude code session without a token count", server(llm.Model{Name: "cc-test · haiku-5-5", Generations: []llm.Generation{{Speed: 142}}}), []string{"GEN 999t/s"}},
+		{"claude code session without a token count", server(llm.Model{Name: "cc-test · haiku-5-5", Generations: []llm.Generation{{Elapsed: 42 * time.Second}}}), []string{"GEN 999t/s"}},
 		{"loading", server(llm.Model{Name: "llama3.2:1b", Loading: true}), []string{"load"}},
 		{"idle", server(llm.Model{Name: "llama3.2:1b"}), []string{"idle"}},
 	}
@@ -85,8 +85,12 @@ func TestLLMBarColumns(t *testing.T) {
 		}}), []string{"Qwen3.8-27B/GEN 2.5K 65t/s/green"}},
 		// The first reading of an Ollama request has no speed yet.
 		{"speed not measured yet", server(writing("a", 10, 0)), []string{"a/GEN 10/green"}},
-		// Claude Code: the session's model names the column; no token count while it writes.
-		{"claude code session", server(writing("mac-status · opus-5-5", 0, 108)), []string{"opus-5-5/GEN 108t/s/green"}},
+		// Claude Code: the session's model names the column; while it writes only
+		// the request's time so far is known.
+		{"claude code session", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 42 * time.Second}}}),
+			[]string{"opus-5-5/GEN 42s/green"}},
+		{"claude code session, long request", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 3*time.Minute + 20*time.Second}}}),
+			[]string{"opus-5-5/GEN 3m/green"}},
 		// "…" would look cut off; a dash says there is no value yet, like "LLM/–".
 		// Before its first answer a session's model is unknown: "LLM", not the project.
 		{"claude code session, nothing known yet", server(llm.Model{Name: "cc-test", Sessions: 1, Generations: []llm.Generation{{}}}), []string{"LLM/GEN –/green"}},
@@ -250,16 +254,28 @@ func TestNewLLMGraph(t *testing.T) {
 	// Claude Code sessions have no size and no token count while a request runs.
 	t.Run("claude code sessions", func(t *testing.T) {
 		status := llm.Status{Servers: []llm.Server{{Name: "Claude Code", Live: true, Models: []llm.Model{
-			{Name: "app · opus-5-5", Generations: []llm.Generation{{Speed: 100}}},
-			{Name: "web · sonnet-5-5", Idle: 3 * time.Minute, LastSpeed: 142, Sessions: 2},
+			{Name: "app · opus-5-5", Context: 142_004, Generations: []llm.Generation{{Elapsed: 42 * time.Second}}},
+			{Name: "web · sonnet-5-5", Idle: 3 * time.Minute, LastSpeed: 142, Sessions: 2, Context: 8_400},
 			// The project is cut, not the model.
 			{Name: "developer-framework · opus-5-5", Idle: 30 * time.Second, LastSpeed: 60, Sessions: 1},
 		}}}}
 		graph := newLLMGraph(newHistory(), newHistory(), status)
-		want := []string{"app · opus-5-5 · busy", "  Gen · 100 t/s", "web · sonnet-5-5 · 142 t/s · 2 sessions · idle 3m",
+		want := []string{"app · opus-5-5 · ctx 142K · busy", "  Gen · 42s", "web · sonnet-5-5 · ctx 8.4K · 142 t/s · 2 sessions · idle 3m",
 			"developer-fram… · opus-5-5 · 60 t/s · idle <1m"}
 		if texts := llmFooterTexts(graph); !slices.Equal(texts, want) || headerTexts(graph) != "Claude Code" {
 			t.Errorf("footer = %q, header = %q; want %q, Claude Code", texts, headerTexts(graph), want)
+		}
+	})
+	// Kiro logs credits but no tokens, so a busy session has no speed.
+	t.Run("kiro sessions", func(t *testing.T) {
+		status := llm.Status{Servers: []llm.Server{{Name: "Kiro", Live: true, Models: []llm.Model{
+			{Name: "app · sonnet-4.5", Sessions: 1, Credits: 0.5, Generations: []llm.Generation{{}}},
+			{Name: "web · opus-4.8", Sessions: 2, Credits: 1.25, Idle: 2 * time.Minute},
+		}}}}
+		graph := newLLMGraph(newHistory(), newHistory(), status)
+		want := []string{"app · sonnet-4.5 · 0.50 credits · busy", "  Gen", "web · opus-4.8 · 2 sessions · 1.25 credits · idle 2m"}
+		if texts := llmFooterTexts(graph); !slices.Equal(texts, want) {
+			t.Errorf("footer = %q, want %q", texts, want)
 		}
 	})
 	t.Run("stalled request", func(t *testing.T) {

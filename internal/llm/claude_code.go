@@ -1,12 +1,10 @@
 package llm
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +29,8 @@ const claudeMinTokens = 100
 var errNotRunning = errors.New("not running")
 
 // claudeCode reads the session logs of Claude Code (~/.claude/projects/<project>/
-// <session>.jsonl). It has no live data, but each finished response is logged
+// <session>.jsonl) and those of their subagents (<project>/<session>/subagents/
+// agent-<id>.jsonl). It has no live data, but each finished response is logged
 // with its output tokens, so the speed of a response is those tokens divided by
 // the time since its request was sent.
 type claudeCode struct {
@@ -54,15 +53,19 @@ func claudeProjectsDir() (string, error) {
 	return filepath.Join(home, ".claude", "projects"), nil
 }
 
-// claudeSession is what one session log has said so far.
+// claudeSession is what one session or subagent log has said so far.
 type claudeSession struct {
-	offset     int64 // bytes read, up to the last complete line
-	project    string
-	model      string
-	sent       time.Time // last request
-	responseID string
-	answered   time.Time // last line of the latest response
-	speed      float64   // tokens per second of the latest long response
+	offset        int64 // bytes read, up to the last complete line
+	project       string
+	model         string
+	sent          time.Time // last request
+	responseID    string
+	answered      time.Time        // last line of the latest response
+	speed         float64          // tokens per second of the latest long response
+	measured      time.Time        // when speed was measured
+	contextTokens int              // prompt tokens of the latest response, cached ones included
+	runningTool   bool             // the latest response called a tool whose result is not logged yet
+	subagents     []*claudeSession // of a session: its recently active subagents, as of the last read
 }
 
 func (c *claudeCode) read(context.Context) (Server, error) {
@@ -77,85 +80,78 @@ func (c *claudeCode) read(context.Context) (Server, error) {
 	if err != nil {
 		return Server{}, fmt.Errorf("claude code logs: %w", err)
 	}
+	subagentPaths, err := filepath.Glob(filepath.Join(dir, "*", "*", "subagents", "*.jsonl"))
+	if err != nil {
+		return Server{}, fmt.Errorf("claude code logs: %w", err)
+	}
+	subagentsOf := map[string][]string{} // by session log path
+	for _, path := range subagentPaths {
+		session := filepath.Dir(filepath.Dir(path)) + ".jsonl"
+		subagentsOf[session] = append(subagentsOf[session], path)
+	}
 	if c.sessions == nil {
 		c.sessions = map[string]*claudeSession{}
 	}
 	now := c.now()
-	// Sessions with the same project and model share one line, in log order.
-	var names []string
-	groups := map[string][]*claudeSession{}
+	quietBefore := now.Add(-claudeActiveWindow)
+	var sessions []*claudeSession
 	var errs []error
 	for _, path := range paths {
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue // deleted since the listing
+		var subagents []*claudeSession
+		for _, subagentPath := range subagentsOf[path] {
+			subagent, err := c.readLog(subagentPath, quietBefore)
+			if err != nil {
+				errs = append(errs, err)
+			}
+			if subagent != nil {
+				subagents = append(subagents, subagent)
+			}
 		}
+		sessionQuietBefore := quietBefore
+		if len(subagents) > 0 {
+			// A session logs nothing while it waits for its subagents.
+			sessionQuietBefore = time.Time{}
+		}
+		session, err := c.readLog(path, sessionQuietBefore)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("claude code log: %w", err))
-			continue
+			errs = append(errs, err)
 		}
-		if now.Sub(info.ModTime()) > claudeActiveWindow {
-			delete(c.sessions, path)
-			continue
-		}
-		session := c.sessions[path]
 		if session == nil {
-			session = &claudeSession{}
-			c.sessions[path] = session
-		}
-		if err := session.readNewLines(path, info.Size()); err != nil {
-			errs = append(errs, fmt.Errorf("claude code log %s: %w", filepath.Base(path), err))
 			continue
 		}
+		session.subagents = subagents
 		// Only conversations with a working folder and a request: the session
 		// /clear starts holds just the command until the next question.
 		if session.project == "" || session.sent.IsZero() && session.answered.IsZero() {
 			continue
 		}
-		name := session.name()
-		if groups[name] == nil {
-			names = append(names, name)
-		}
-		groups[name] = append(groups[name], session)
+		sessions = append(sessions, session)
 	}
 	// One unreadable log only loses its own session.
 	c.errors.Report(errors.Join(errs...))
-	if len(names) == 0 {
+	if len(sessions) == 0 {
 		return Server{}, errNotRunning
 	}
-	server := Server{Name: "Claude Code", Live: true}
-	for _, name := range names {
-		server.Models = append(server.Models, sessionsStatus(name, groups[name], now))
-	}
-	return server, nil
+	return Server{Name: "Claude Code", Live: true, Models: sessionModels(sessions, now, sessionsStatus)}, nil
 }
 
-// readNewLines reads the complete lines added since the last call; a line
-// Claude Code is still writing is left for the next one.
+// readLog reads the new lines of one log, unless it was last written before
+// quietBefore; then, or when it is gone, it is dropped and nil returned.
+func (c *claudeCode) readLog(path string, quietBefore time.Time) (*claudeSession, error) {
+	session, err := readSessionLog(c.sessions, path, quietBefore, (*claudeSession).readNewLines)
+	if err != nil {
+		return nil, fmt.Errorf("claude code log %s: %w", filepath.Base(path), err)
+	}
+	return session, nil
+}
+
 func (s *claudeSession) readNewLines(path string, size int64) error {
 	if size < s.offset {
 		*s = claudeSession{} // rewritten from the start
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if _, err := file.Seek(s.offset, io.SeekStart); err != nil {
-		return err
-	}
-	reader := bufio.NewReader(file)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		s.offset += int64(len(line))
-		s.add(line)
-	}
+	var err error
+	s.offset, err = tailLines(path, s.offset, s.add)
+	return err
 }
 
 // claudeEntry holds the fields of a log line that matter here; the message is
@@ -164,15 +160,20 @@ type claudeEntry struct {
 	Type      string          `json:"type"`
 	Timestamp time.Time       `json:"timestamp"`
 	Cwd       string          `json:"cwd"`
-	IsMeta    bool            `json:"isMeta"` // a note by Claude Code, not a request
+	IsMeta    bool            `json:"isMeta"`       // a note by Claude Code, not a request
+	EndsTurn  bool            `json:"toolEndsTurn"` // a tool result after which no request follows
 	Message   json.RawMessage `json:"message"`
 }
 
 type claudeResponse struct {
-	ID    string `json:"id"`
-	Model string `json:"model"`
-	Usage *struct {
-		OutputTokens int `json:"output_tokens"`
+	ID         string `json:"id"`
+	Model      string `json:"model"`
+	StopReason string `json:"stop_reason"`
+	Usage      *struct {
+		InputTokens              int `json:"input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
 	} `json:"usage"`
 }
 
@@ -198,8 +199,12 @@ func (s *claudeSession) add(line []byte) {
 		if entry.IsMeta || json.Unmarshal(entry.Message, &message) != nil {
 			return
 		}
+		s.runningTool = false
 		text := messageText(message.Content)
 		switch {
+		case entry.EndsTurn:
+			// The tool ended the turn, like the handback of a subagent.
+			s.answered = later(s.answered, entry.Timestamp)
 		case strings.HasPrefix(text, "[Request interrupted by user"):
 			// Cancelled: no answer follows, so the session is not busy.
 			s.answered = later(s.answered, entry.Timestamp)
@@ -224,48 +229,93 @@ func (s *claudeSession) addResponse(response claudeResponse, at time.Time) {
 	}
 	s.responseID = response.ID
 	s.answered = later(s.answered, at)
-	tokens := response.Usage.OutputTokens
+	s.runningTool = response.StopReason == "tool_use"
+	usage := response.Usage
+	// A response Claude Code makes up itself, like an error, has no usage.
+	if contextTokens := usage.InputTokens + usage.CacheReadInputTokens + usage.CacheCreationInputTokens; contextTokens > 0 {
+		s.contextTokens = contextTokens
+	}
+	tokens := usage.OutputTokens
 	if seconds := at.Sub(s.sent).Seconds(); tokens >= claudeMinTokens && seconds > 0 {
 		s.speed = float64(tokens) / seconds
+		s.measured = at
 	}
 }
 
-// name is "app · opus-5-5", or "app" before the first answer names the model.
 func (s *claudeSession) name() string {
-	if s.model == "" {
-		return s.project
-	}
-	return s.project + " · " + s.model
+	return sessionName(s.project, s.model)
 }
 
-// busy reports whether a request waits for its answer.
-func (s *claudeSession) busy(now time.Time) bool {
+// waiting reports whether the log's latest request waits for its answer.
+func (s *claudeSession) waiting(now time.Time) bool {
 	return s.sent.After(s.answered) && now.Sub(s.sent) < claudeBusyLimit
+}
+
+// busySince is when the oldest request still in progress was sent, or zero
+// when the session is idle: its own request waiting for an answer, or one of
+// a subagent, which also counts while the subagent runs a tool, since its
+// parent waits for the subagent's whole turn.
+func (s *claudeSession) busySince(now time.Time) time.Time {
+	var since time.Time
+	if s.waiting(now) {
+		since = s.sent
+	}
+	for _, subagent := range s.subagents {
+		working := subagent.waiting(now) || subagent.runningTool && now.Sub(subagent.sent) < claudeBusyLimit
+		if working && (since.IsZero() || subagent.sent.Before(since)) {
+			since = subagent.sent
+		}
+	}
+	return since
+}
+
+// lastAnswer is the newest answer of the session or its subagents.
+func (s *claudeSession) lastAnswer() time.Time {
+	answered := s.answered
+	for _, subagent := range s.subagents {
+		answered = later(answered, subagent.answered)
+	}
+	return answered
+}
+
+// lastSpeed is the speed of the newest long response of the session or its
+// subagents, which may use another model than the session.
+func (s *claudeSession) lastSpeed() float64 {
+	newest := s
+	for _, subagent := range s.subagents {
+		if subagent.measured.After(newest.measured) {
+			newest = subagent
+		}
+	}
+	return newest.speed
 }
 
 // sessionsStatus shows sessions of one project and model as one model: busy
 // with one request per busy session, otherwise idle since the newest answer
-// and at its speed.
+// and at its speed; with the context size of the session answered last.
 func sessionsStatus(name string, sessions []*claudeSession, now time.Time) Model {
 	model := Model{Name: name, Sessions: len(sessions)}
 	var newest *claudeSession
 	for _, session := range sessions {
-		if session.busy(now) {
-			// shortcut: the speed of the request in flight is only logged when it
-			// is done, so the session's last speed stands in until then.
-			model.Generations = append(model.Generations, Generation{Speed: session.speed})
+		if since := session.busySince(now); !since.IsZero() {
+			// The speed of the request in flight is only logged when it is
+			// done, so only its time so far is known.
+			model.Generations = append(model.Generations, Generation{Elapsed: now.Sub(since)})
 		}
-		if newest == nil || session.answered.After(newest.answered) {
+		if newest == nil || session.lastAnswer().After(newest.lastAnswer()) {
 			newest = session
 		}
 	}
+	// shortcut: the context limit is not logged and differs by model and plan,
+	// so only the size is shown; add the limit once the log names it.
+	model.Context = newest.contextTokens
 	if model.Busy() {
 		return model
 	}
-	if !newest.answered.IsZero() {
-		model.Idle = now.Sub(newest.answered)
+	if answered := newest.lastAnswer(); !answered.IsZero() {
+		model.Idle = now.Sub(answered)
 	}
-	model.LastSpeed = newest.speed
+	model.LastSpeed = newest.lastSpeed()
 	return model
 }
 

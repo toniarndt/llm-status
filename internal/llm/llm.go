@@ -1,5 +1,6 @@
-// Package llm reads what local LLM servers (oMLX, Ollama) are doing: which
-// models are loaded, which requests are prefilling or generating and how fast.
+// Package llm reads what local LLM servers (oMLX, Ollama) and coding agents
+// (Claude Code, Codex, Kiro) are doing: which models are loaded, which requests are
+// prefilling or generating and how fast.
 // Monitor polls every known server and skips the ones that are not running.
 package llm
 
@@ -54,6 +55,10 @@ type Generation struct {
 	// Time since the last output token; 0 when unknown. A long pause means
 	// the request hangs, e.g. its client stopped reading or memory runs out.
 	SinceLastToken time.Duration
+	// Time since the request was sent; 0 when unknown. Only the coding agents
+	// (Claude Code, Codex, Kiro) set it, as their logs give neither tokens nor
+	// speed until the answer is done.
+	Elapsed time.Duration
 }
 
 // stallAfter is how long a generation may go without a token before it counts
@@ -77,6 +82,8 @@ type Model struct {
 	ExpiresIn   time.Duration // time until the server unloads it; 0 when unknown
 	LastSpeed   float64       // tokens per second of the last answer while idle (Claude Code); 0 when unknown
 	Sessions    int           // Claude Code sessions shown as this model; 0 for other servers
+	Context     int           // tokens in the context of the session answered last (Claude Code); 0 when unknown
+	Credits     float64       // Kiro credits used by the sessions shown as this model; 0 for other servers
 }
 
 // Busy reports whether the model is working on a request.
@@ -208,12 +215,14 @@ type Monitor struct {
 }
 
 // NewMonitor watches oMLX and Ollama at their configured addresses, and the
-// session logs of Claude Code.
+// session logs of Claude Code, Codex and Kiro.
 func NewMonitor() *Monitor {
 	return &Monitor{probes: []*probe{
 		{provider: newOMLX()},
 		{provider: newOllama()},
 		{provider: newClaudeCode()},
+		{provider: newCodex()},
+		{provider: newKiro()},
 	}}
 }
 

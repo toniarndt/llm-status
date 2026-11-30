@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +17,7 @@ type claudeLog struct {
 	dir   string
 	path  string
 	start time.Time
+	last  time.Time // time of the newest line
 }
 
 func newClaudeLog(t *testing.T) *claudeLog {
@@ -36,7 +38,8 @@ func (l *claudeLog) add(at time.Duration, line string) {
 		l.t.Fatal(err)
 	}
 	defer file.Close()
-	timestamp := l.start.Add(at).Format(time.RFC3339Nano)
+	l.last = l.start.Add(at)
+	timestamp := l.last.Format(time.RFC3339Nano)
 	if _, err := fmt.Fprintf(file, line+"\n", timestamp); err != nil {
 		l.t.Fatal(err)
 	}
@@ -50,6 +53,34 @@ func (l *claudeLog) assistant(at time.Duration, id string, outputTokens int) {
 	l.add(at, `{"type":"assistant","timestamp":"%s","cwd":"/Users/me/app","message":{"id":"`+id+
 		`","model":"claude-opus-5-5","content":[{"type":"text","text":"hi"}],"usage":{"input_tokens":4,"output_tokens":`+
 		fmt.Sprint(outputTokens)+`}}}`)
+}
+
+// response appends one line of a response that stopped for stopReason; usage
+// is its usage object as JSON.
+func (l *claudeLog) response(at time.Duration, id, stopReason, usage string) {
+	l.add(at, `{"type":"assistant","timestamp":"%s","cwd":"/Users/me/app","message":{"id":"`+id+
+		`","model":"claude-opus-5-5","stop_reason":"`+stopReason+`","content":[{"type":"text","text":"hi"}],"usage":`+usage+`}}`)
+}
+
+func (l *claudeLog) request(at time.Duration) {
+	l.add(at, `{"type":"api-request","timestamp":"%s","id":"r"}`)
+}
+
+// toolResult appends the result of a tool; endsTurn marks one after which no
+// request follows, like a subagent's handback.
+func (l *claudeLog) toolResult(at time.Duration, endsTurn bool) {
+	l.add(at, `{"type":"user","timestamp":"%s","cwd":"/Users/me/app","toolEndsTurn":`+fmt.Sprint(endsTurn)+
+		`,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"done"}]}}`)
+}
+
+// subagent starts the log of a subagent of the session.
+func (l *claudeLog) subagent() *claudeLog {
+	l.t.Helper()
+	dir := filepath.Join(strings.TrimSuffix(l.path, ".jsonl"), "subagents")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		l.t.Fatal(err)
+	}
+	return &claudeLog{t: l.t, dir: l.dir, path: filepath.Join(dir, "agent-a1.jsonl"), start: l.start}
 }
 
 // reader reads the log as if the clock stood at now; files modified within
@@ -101,10 +132,15 @@ func TestClaudeCodeRead(t *testing.T) {
 	t.Run("request waiting for its response", func(t *testing.T) {
 		log.user(70*time.Second, "next question")
 		log.touch(now)
+		reader.now = func() time.Time { return log.start.Add(75 * time.Second) }
 		model := readOne(t, reader)
-		// The speed of the request in flight is not known yet; the last one stands in.
-		if len(model.Generations) != 1 || model.Generations[0].Speed != 100 {
-			t.Errorf("model = %+v, want one generation at 100 t/s", model)
+		// The speed of the request in flight is not known yet, only its time so far.
+		if len(model.Generations) != 1 || model.Generations[0] != (Generation{Elapsed: 5 * time.Second}) {
+			t.Errorf("model = %+v, want one generation of 5s without a speed", model)
+		}
+		status := Status{Servers: []Server{{Models: []Model{model}}}}
+		if speed := status.GenerationSpeed(); speed != 0 {
+			t.Errorf("GenerationSpeed() = %v, want 0 while no speed is known", speed)
 		}
 	})
 	t.Run("short response keeps the speed", func(t *testing.T) {
@@ -145,8 +181,9 @@ func TestClaudeCodeReadMergesSessions(t *testing.T) {
 	}
 	log.user(40*time.Second, "next")
 	log.touch(now)
-	if model := readOne(t, reader); len(model.Generations) != 1 || model.Generations[0].Speed != 100 {
-		t.Errorf("model = %+v, want the first session busy at its 100 t/s", model)
+	reader.now = func() time.Time { return log.start.Add(45 * time.Second) }
+	if model := readOne(t, reader); len(model.Generations) != 1 || model.Generations[0].Elapsed != 5*time.Second {
+		t.Errorf("model = %+v, want the first session busy for 5s", model)
 	}
 }
 
@@ -285,4 +322,163 @@ func TestClaudeCodeReadNoSession(t *testing.T) {
 			t.Errorf("err = %v, want errNotRunning", err)
 		}
 	})
+}
+
+// A subagent logs into its own file below the session's folder. It is no
+// session of its own: while it works its session is busy, even when the
+// session itself has not logged for longer than claudeActiveWindow, and its
+// long responses count for the session's speed.
+func TestClaudeCodeReadSubagents(t *testing.T) {
+	const usage = `{"input_tokens":4,"output_tokens":400}`
+	// The session asks a subagent at 2 s and waits for it.
+	delegate := func(session *claudeLog) {
+		session.user(0, "hello")
+		session.response(2*time.Second, "msg_1", "tool_use", `{"input_tokens":4,"output_tokens":20}`)
+	}
+	tests := []struct {
+		name     string
+		session  func(*claudeLog)
+		subagent func(*claudeLog)
+		now      time.Duration
+		// wantElapsed is the time of the request in progress; 0 when idle.
+		wantElapsed time.Duration
+		wantIdle    time.Duration
+		wantSpeed   float64
+	}{
+		{
+			name:        "request of a subagent in flight",
+			session:     delegate,
+			subagent:    func(l *claudeLog) { l.user(3*time.Second, "task"); l.request(4 * time.Second) },
+			now:         10 * time.Second,
+			wantElapsed: 6 * time.Second,
+		},
+		{
+			name:    "subagent runs a tool",
+			session: delegate,
+			subagent: func(l *claudeLog) {
+				l.request(10 * time.Second)
+				l.response(12*time.Second, "msg_a", "tool_use", usage)
+			},
+			now:         40 * time.Second,
+			wantElapsed: 30 * time.Second,
+		},
+		{
+			name:    "session quiet for longer than claudeActiveWindow while its subagent works",
+			session: delegate,
+			subagent: func(l *claudeLog) {
+				l.request(10 * time.Second)
+				l.response(12*time.Second, "msg_a", "tool_use", usage)
+				l.toolResult(14*time.Minute, false)
+				l.request(14 * time.Minute)
+			},
+			now:         14*time.Minute + 5*time.Second,
+			wantElapsed: 5 * time.Second,
+		},
+		{
+			name: "background subagent after the session's turn ended",
+			session: func(l *claudeLog) {
+				l.user(0, "hello")
+				l.response(2*time.Second, "msg_1", "end_turn", `{"input_tokens":4,"output_tokens":20}`)
+			},
+			subagent:    func(l *claudeLog) { l.request(10 * time.Second) },
+			now:         12 * time.Second,
+			wantElapsed: 2 * time.Second,
+		},
+		{
+			// 400 tokens in 2 s; the handback ends the subagent's turn.
+			name: "finished subagent",
+			session: func(l *claudeLog) {
+				delegate(l)
+				l.toolResult(13*time.Second, false)
+				l.response(20*time.Second, "msg_2", "end_turn", `{"input_tokens":4,"output_tokens":20}`)
+			},
+			subagent: func(l *claudeLog) {
+				l.request(10 * time.Second)
+				l.response(12*time.Second, "msg_a", "tool_use", usage)
+				l.toolResult(13*time.Second, true)
+			},
+			now:       30 * time.Second,
+			wantIdle:  10 * time.Second,
+			wantSpeed: 200,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newClaudeLog(t)
+			test.session(session)
+			subagent := session.subagent()
+			test.subagent(subagent)
+			session.touch(session.last)
+			subagent.touch(subagent.last)
+			model := readOne(t, session.reader(session.start.Add(test.now)))
+			var elapsed time.Duration
+			if len(model.Generations) == 1 {
+				elapsed = model.Generations[0].Elapsed
+			}
+			if len(model.Generations) > 1 || elapsed != test.wantElapsed || model.Idle != test.wantIdle ||
+				model.LastSpeed != test.wantSpeed || model.Sessions != 1 {
+				t.Errorf("model = %+v, want one session, request for %v, idle %v at %v t/s",
+					model, test.wantElapsed, test.wantIdle, test.wantSpeed)
+			}
+		})
+	}
+}
+
+// The context of a session is the prompt of its latest response, cached parts
+// included; a subagent has a context of its own.
+func TestClaudeCodeReadContext(t *testing.T) {
+	const full = `{"input_tokens":4,"cache_read_input_tokens":100000,"cache_creation_input_tokens":42000,"output_tokens":20}`
+	tests := []struct {
+		name     string
+		session  func(*claudeLog)
+		subagent func(*claudeLog)
+		want     int
+	}{
+		{
+			name:    "input, cache read and cache creation",
+			session: func(l *claudeLog) { l.response(2*time.Second, "msg_1", "end_turn", full) },
+			want:    142_004,
+		},
+		{
+			name: "latest response counts",
+			session: func(l *claudeLog) {
+				l.response(2*time.Second, "msg_1", "end_turn", full)
+				l.response(4*time.Second, "msg_2", "end_turn", `{"input_tokens":10,"cache_read_input_tokens":5000,"output_tokens":20}`)
+			},
+			want: 5010,
+		},
+		{
+			// Claude Code logs an error as a response of its own without tokens.
+			name: "response without tokens keeps the context",
+			session: func(l *claudeLog) {
+				l.response(2*time.Second, "msg_1", "end_turn", full)
+				l.response(4*time.Second, "msg_2", "stop_sequence", `{"input_tokens":0,"output_tokens":0}`)
+			},
+			want: 142_004,
+		},
+		{
+			name:    "subagent context left out",
+			session: func(l *claudeLog) { l.response(2*time.Second, "msg_1", "tool_use", full) },
+			subagent: func(l *claudeLog) {
+				l.response(5*time.Second, "msg_a", "end_turn", `{"input_tokens":900000,"output_tokens":20}`)
+			},
+			want: 142_004,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newClaudeLog(t)
+			session.user(0, "hello")
+			test.session(session)
+			session.touch(session.last)
+			if test.subagent != nil {
+				subagent := session.subagent()
+				test.subagent(subagent)
+				subagent.touch(subagent.last)
+			}
+			if model := readOne(t, session.reader(session.start.Add(10*time.Second))); model.Context != test.want {
+				t.Errorf("Context = %d, want %d", model.Context, test.want)
+			}
+		})
+	}
 }

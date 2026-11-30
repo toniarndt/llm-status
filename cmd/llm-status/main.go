@@ -1,4 +1,4 @@
-// Command llm-status shows what local LLMs (oMLX, Ollama) and Claude Code are
+// Command llm-status shows what local LLMs (oMLX, Ollama), Claude Code, Codex and Kiro are
 // doing in the macOS menu bar, with speed graphs and model details in its menu.
 package main
 
