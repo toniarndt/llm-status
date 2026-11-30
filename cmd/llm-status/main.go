@@ -8,5 +8,6 @@ import "github.com/toniarndt/llm-status/internal/menubar"
 var version = "dev"
 
 func main() {
+	go exitWhenReplaced()
 	menubar.Run(version)
 }

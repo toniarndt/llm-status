@@ -29,7 +29,7 @@ brew install toniarndt/tap/llm-status
 brew services start llm-status
 ```
 
-`brew services` starts llm-status at login and restarts it after a crash. Update with `brew upgrade llm-status`.
+`brew services` starts llm-status at login and restarts it after a crash. Update with `brew upgrade llm-status`; the running llm-status then restarts itself with the new version.
 
 ## Uninstall
 
