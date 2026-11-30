@@ -2,7 +2,7 @@
   <img src="docs/logo.svg" alt="" width="64">
 </p>
 <h1 align="center">llm-status</h1>
-<p align="center">A small menu bar helper that shows what your local LLMs and Claude Code are busy with.</p>
+<p align="center">A small menu bar helper that shows what your local LLMs and coding agents are busy with.</p>
 <p align="center">
   <img src="docs/menu-bar.png" alt="Two working models in the menu bar" width="148">
   <br>
