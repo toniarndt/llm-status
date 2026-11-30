@@ -459,12 +459,14 @@ func TestStatusAggregates(t *testing.T) {
 	status := Status{Servers: []Server{{Models: []Model{
 		{Prefills: []Prefill{{Processed: 100, Total: 400, Speed: 1000}}},
 		{Prefills: []Prefill{{Processed: 100, Total: 100, Speed: 500}}, Generations: []Generation{{Speed: 40}, {Speed: 20}}},
+		// A coding agent: the speed of its turn's newest response.
+		{Generations: []Generation{{Elapsed: time.Minute, ResponseSpeed: 30}}},
 	}}}}
 	if got := status.PrefillSpeed(); got != 1500 {
 		t.Errorf("PrefillSpeed() = %v, want 1500", got)
 	}
-	if got := status.GenerationSpeed(); got != 60 {
-		t.Errorf("GenerationSpeed() = %v, want 60", got)
+	if got := status.GenerationSpeed(); got != 90 {
+		t.Errorf("GenerationSpeed() = %v, want 90", got)
 	}
 	if processed, total, ok := status.PrefillTokens(); !ok || processed != 200 || total != 500 {
 		t.Errorf("PrefillTokens() = %v, %v, %v; want 200, 500, true", processed, total, ok)

@@ -312,19 +312,26 @@ func (s *kiroSession) busy(now time.Time) bool {
 
 // kiroStatus shows sessions of one project and model as one model: one request
 // per busy session with its time so far, without a speed as Kiro logs no tokens,
-// otherwise idle since the newest turn end; credits of all its sessions.
+// otherwise idle since the newest turn end, with that turn's duration; credits
+// of all its sessions.
 func kiroStatus(name string, sessions []*kiroSession, now time.Time) Model {
 	model := Model{Name: name, Sessions: len(sessions)}
-	var ended time.Time
+	var newest *kiroSession
 	for _, session := range sessions {
 		model.Credits += session.credits
 		if session.busy(now) {
 			model.Generations = append(model.Generations, Generation{Elapsed: now.Sub(session.started)})
 		}
-		ended = later(ended, session.ended)
+		if newest == nil || session.ended.After(newest.ended) {
+			newest = session
+		}
 	}
-	if !model.Busy() && !ended.IsZero() {
-		model.Idle = now.Sub(ended)
+	if model.Busy() || newest.ended.IsZero() {
+		return model
+	}
+	model.Idle = now.Sub(newest.ended)
+	if newest.ended.After(newest.started) {
+		model.Finished = Generation{Elapsed: newest.ended.Sub(newest.started)}
 	}
 	return model
 }

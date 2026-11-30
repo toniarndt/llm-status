@@ -55,10 +55,14 @@ type Generation struct {
 	// Time since the last output token; 0 when unknown. A long pause means
 	// the request hangs, e.g. its client stopped reading or memory runs out.
 	SinceLastToken time.Duration
-	// Time since the request was sent; 0 when unknown. Only the coding agents
-	// (Claude Code, Codex, Kiro) set it, as their logs give neither tokens nor
-	// speed until the answer is done.
+	// Time since the turn started (the user's prompt, tool calls included),
+	// or in Model.Finished the turn's whole duration; 0 when unknown. Only the
+	// coding agents (Claude Code, Codex, Kiro) set it, as their logs give
+	// neither tokens nor speed until the answer is done.
 	Elapsed time.Duration
+	// Speed of the newest long response in the coding agent's turn in progress
+	// (Claude Code), known after each response; 0 before the first one.
+	ResponseSpeed float64
 }
 
 // stallAfter is how long a generation may go without a token before it counts
@@ -84,6 +88,10 @@ type Model struct {
 	Sessions    int           // Claude Code sessions shown as this model; 0 for other servers
 	Context     int           // tokens in the context of the session answered last (Claude Code); 0 when unknown
 	Credits     float64       // Kiro credits used by the sessions shown as this model; 0 for other servers
+	// Finished is the turn that ended last, while idle (coding agents only):
+	// Elapsed is its duration, Speed its own speed or 0 when too short to
+	// measure or unknown. Zero when unknown or busy.
+	Finished Generation
 }
 
 // Busy reports whether the model is working on a request.
@@ -140,7 +148,11 @@ func (s Status) GenerationSpeed() float64 {
 	total := 0.0
 	for _, model := range s.Models() {
 		for _, generation := range model.Generations {
-			total += generation.Speed
+			if generation.Speed > 0 {
+				total += generation.Speed
+			} else {
+				total += generation.ResponseSpeed
+			}
 		}
 	}
 	return total
