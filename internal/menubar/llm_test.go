@@ -48,13 +48,15 @@ func TestLLMBarColumnReserve(t *testing.T) {
 	}{
 		{"writing with a token count", server(llm.Model{Name: "llama3.2:1b", Generations: []llm.Generation{{Tokens: 523, Speed: 174}}}), []string{"GEN 9.9K 999t/s"}},
 		{"reading a prompt", server(llm.Model{Name: "llama3.2:1b", Prefills: []llm.Prefill{{Processed: 1556}}}), []string{"GEN 9.9K 999t/s"}},
-		{"claude code session without a token count", server(llm.Model{Name: "cc-test · haiku-5-5", Generations: []llm.Generation{{Elapsed: 42 * time.Second}}}), []string{"GEN 999t/s"}},
+		{"claude code session without a token count", server(llm.Model{Name: "cc-test · haiku-5-5", Generations: []llm.Generation{{Elapsed: 42 * time.Second}}}), []string{"GEN 59s"}},
 		{"loading", server(llm.Model{Name: "llama3.2:1b", Loading: true}), []string{"load"}},
 		{"idle", server(llm.Model{Name: "llama3.2:1b"}), []string{"idle"}},
+		{"claude code answer just finished", server(llm.Model{Name: "cc-test · haiku-5-5", Sessions: 1, Idle: 3 * time.Second,
+			Finished: llm.Generation{Elapsed: 14 * time.Second, Speed: 92}}), []string{"GEN 59s 999t/s"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := llmBarColumns(test.status, time.Unix(0, 0))[0].Reserve; !slices.Equal(got, test.want) {
+			if got := llmBarColumns(test.status, &barPager{}, time.Unix(0, 0))[0].Reserve; !slices.Equal(got, test.want) {
 				t.Errorf("Reserve = %q, want %q", got, test.want)
 			}
 		})
@@ -85,38 +87,59 @@ func TestLLMBarColumns(t *testing.T) {
 		}}), []string{"Qwen3.8-27B/GEN 2.5K 65t/s/green"}},
 		// The first reading of an Ollama request has no speed yet.
 		{"speed not measured yet", server(writing("a", 10, 0)), []string{"a/GEN 10/green"}},
-		// Claude Code: the session's model names the column; while it writes only
-		// the request's time so far is known.
+		// Claude Code: the session's project names the column, so sessions of one
+		// model tell apart; while it writes only the request's time so far is known.
 		{"claude code session", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 42 * time.Second}}}),
-			[]string{"opus-5-5/GEN 42s/green"}},
+			[]string{"mac-status/GEN 42s/green"}},
 		{"claude code session, long request", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 3*time.Minute + 20*time.Second}}}),
-			[]string{"opus-5-5/GEN 3m/green"}},
+			[]string{"mac-status/GEN 3m/green"}},
 		// "…" would look cut off; a dash says there is no value yet, like "LLM/–".
-		// Before its first answer a session's model is unknown: "LLM", not the project.
-		{"claude code session, nothing known yet", server(llm.Model{Name: "cc-test", Sessions: 1, Generations: []llm.Generation{{}}}), []string{"LLM/GEN –/green"}},
+		// Before its first answer a session's name is just its project.
+		{"claude code session, nothing known yet", server(llm.Model{Name: "cc-test", Sessions: 1, Generations: []llm.Generation{{}}}), []string{"cc-test/GEN –/green"}},
+		{"long project name", server(llm.Model{Name: "developer-framework · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: time.Second}}}),
+			[]string{"developer-f…/GEN 1s/green"}},
 		// Ollama does not know the prompt size while it reads it: show the tokens done.
 		{"prefill size unknown", server(llm.Model{Name: "llama3:8b", Prefills: []llm.Prefill{{Processed: 1556}}}), []string{"llama3:8b/PP 1.6K/green"}},
 		{"stalled", server(stalled), []string{"Qwen3.8-27B/GEN 2.5K stalled/yellow"}},
+		// A coding agent's answer just ended: its duration and speed, plain as it is done.
+		{"claude code answer just finished", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Idle: 3 * time.Second,
+			Finished: llm.Generation{Elapsed: 14 * time.Second, Speed: 92}}), []string{"mac-status/GEN 14s 92t/s/"}},
+		{"finished answer too short for a speed", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Idle: 3 * time.Second,
+			Finished: llm.Generation{Elapsed: 2 * time.Second}}), []string{"mac-status/GEN 2s/"}},
+		// The session that started first comes first, so new ones join at the end.
+		{"sessions of one model in several projects", server(
+			llm.Model{Name: "app · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 42 * time.Second}}},
+			llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 3*time.Minute + 20*time.Second}}},
+		), []string{"mac-status/GEN 3m/green", "app/GEN 42s/green"}},
+		{"sessions before their first answer", server(
+			llm.Model{Name: "app", Sessions: 1, Generations: []llm.Generation{{Elapsed: 2 * time.Second}}},
+			llm.Model{Name: "git-runner", Sessions: 1, Generations: []llm.Generation{{Elapsed: 5 * time.Second}}},
+		), []string{"git-runner/GEN 5s/green", "app/GEN 2s/green"}},
+		{"finished answer after finishedHold", server(llm.Model{Name: "mac-status · opus-5-5", Sessions: 1, Idle: finishedHold,
+			Finished: llm.Generation{Elapsed: 14 * time.Second, Speed: 92}}), []string{"LLM/idle/"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := columnTexts(llmBarColumns(test.status, time.Unix(0, 0))); !slices.Equal(got, test.want) {
+			if got := columnTexts(llmBarColumns(test.status, &barPager{}, time.Unix(0, 0))); !slices.Equal(got, test.want) {
 				t.Errorf("llmBarColumns() = %q, want %q", got, test.want)
 			}
 		})
 	}
 }
 
-// Two working models get a column each, most important first. With more, the
-// two columns page through all of them every rotateEvery, each label with its
-// place, and keep the width of all, so the menu bar item stays narrow enough
-// not to be hidden by macOS and does not jump.
+// Two working models get a column each, most important first. With more, both
+// columns page together every rotateEvery, two models a page, with the page in
+// a small column at the right ("2/3"), and keep the width of all, so the menu
+// bar item stays narrow enough not to be hidden by macOS and does not jump. A
+// last page with one model shows it at the right, next to the page, and keeps
+// an empty first column.
 func TestLLMBarColumnsRotate(t *testing.T) {
 	writing := func(name string, tokens int, speed float64) llm.Model {
 		return llm.Model{Name: name, Generations: []llm.Generation{{Tokens: tokens, Speed: speed}}}
 	}
 	prefilling := llm.Model{Name: "mlx-community/Llama-3.2-1B-4bit", Prefills: []llm.Prefill{{Processed: 31_000, Total: 77_000}}}
 	stalled := llm.Model{Name: "Qwen3.8-27B-oQ4e-mtp", Generations: []llm.Generation{{Tokens: 2509, SinceLastToken: time.Minute}}}
+	finished := llm.Model{Name: "app · opus-5-5", Sessions: 1, Idle: time.Second, Finished: llm.Generation{Elapsed: 14 * time.Second, Speed: 92}}
 	turn := func(i int) time.Time { return time.Unix(0, 0).Add(time.Duration(i) * rotateEvery) }
 	tests := []struct {
 		name   string
@@ -127,34 +150,59 @@ func TestLLMBarColumnsRotate(t *testing.T) {
 			{"Llama-3.2-1B/PP 40% 31K/77K/green", "gemma-4-31B/GEN 1.2K 30t/s/green"},
 			{"Llama-3.2-1B/PP 40% 31K/77K/green", "gemma-4-31B/GEN 1.2K 30t/s/green"},
 		}},
-		{"three models take turns", []llm.Model{writing("gemma-4-31B-it", 1200, 30), stalled, prefilling}, [][]string{
-			{"Llama-3.2-1B 1/3/PP 40% 31K/77K/green", "gemma-4-31B 2/3/GEN 1.2K 30t/s/green"},
-			{"Qwen3.8-27B 3/3/GEN 2.5K stalled/yellow", "Llama-3.2-1B 1/3/PP 40% 31K/77K/green"},
-			{"gemma-4-31B 2/3/GEN 1.2K 30t/s/green", "Qwen3.8-27B 3/3/GEN 2.5K stalled/yellow"},
-			{"Llama-3.2-1B 1/3/PP 40% 31K/77K/green", "gemma-4-31B 2/3/GEN 1.2K 30t/s/green"},
+		{"three models page by two", []llm.Model{writing("gemma-4-31B-it", 1200, 30), stalled, prefilling}, [][]string{
+			{"Llama-3.2-1B/PP 40% 31K/77K/green", "gemma-4-31B/GEN 1.2K 30t/s/green", "1/2//"},
+			{"//", "Qwen3.8-27B/GEN 2.5K stalled/yellow", "2/2//"},
+			{"Llama-3.2-1B/PP 40% 31K/77K/green", "gemma-4-31B/GEN 1.2K 30t/s/green", "1/2//"},
+		}},
+		{"working model before a finished one", []llm.Model{finished, writing("gemma-4-31B-it", 1200, 30)}, [][]string{
+			{"gemma-4-31B/GEN 1.2K 30t/s/green", "app/GEN 14s 92t/s/"},
+		}},
+		{"stalled model before a finished one", []llm.Model{finished, stalled}, [][]string{
+			{"Qwen3.8-27B/GEN 2.5K stalled/yellow", "app/GEN 14s 92t/s/"},
+		}},
+		// A finished answer only fills a free column; it never makes the columns page.
+		{"finished model left out instead of paging", []llm.Model{finished, writing("m1", 1, 1), writing("m2", 2, 2)}, [][]string{
+			{"m1/GEN 1 1t/s/green", "m2/GEN 2 2t/s/green"},
+		}},
+		// Finished answers fill the free columns, the newest first.
+		{"newest finished answer fills the free column", []llm.Model{
+			{Name: "a · sonnet-5-5", Sessions: 1, Idle: 5 * time.Second, Finished: llm.Generation{Elapsed: 30 * time.Second, Speed: 95}},
+			writing("m1", 1, 1),
+			{Name: "b · opus-5-5", Sessions: 1, Idle: time.Second, Finished: llm.Generation{Elapsed: 41 * time.Second, Speed: 100}},
+		}, [][]string{
+			{"m1/GEN 1 1t/s/green", "b/GEN 41s 100t/s/"},
 		}},
 		{"four models page by two", []llm.Model{writing("m1", 1, 1), writing("m2", 2, 2), writing("m3", 3, 3), {Name: "m4", Loading: true}}, [][]string{
-			{"m1 1/4/GEN 1 1t/s/green", "m2 2/4/GEN 2 2t/s/green"},
-			{"m3 3/4/GEN 3 3t/s/green", "m4 4/4/load/yellow"},
-			{"m1 1/4/GEN 1 1t/s/green", "m2 2/4/GEN 2 2t/s/green"},
+			{"m1/GEN 1 1t/s/green", "m2/GEN 2 2t/s/green", "1/2//"},
+			{"m3/GEN 3 3t/s/green", "m4/load/yellow", "2/2//"},
+			{"m1/GEN 1 1t/s/green", "m2/GEN 2 2t/s/green", "1/2//"},
+		}},
+		{"five models on three pages", []llm.Model{writing("m1", 1, 1), writing("m2", 2, 2), writing("m3", 3, 3), writing("m4", 4, 4), writing("m5", 5, 5)}, [][]string{
+			{"m1/GEN 1 1t/s/green", "m2/GEN 2 2t/s/green", "1/3//"},
+			{"m3/GEN 3 3t/s/green", "m4/GEN 4 4t/s/green", "2/3//"},
+			{"//", "m5/GEN 5 5t/s/green", "3/3//"},
+			{"m1/GEN 1 1t/s/green", "m2/GEN 2 2t/s/green", "1/3//"},
 		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			status := llm.Status{Servers: []llm.Server{{Name: "oMLX", Live: true, Models: test.models}}}
+			var pager barPager
 			for i, want := range test.want {
-				columns := llmBarColumns(status, turn(i))
+				columns := llmBarColumns(status, &pager, turn(i))
 				if got := columnTexts(columns); !slices.Equal(got, want) {
 					t.Errorf("turn %d: %q, want %q", i, got, want)
 				}
 			}
 		})
 	}
-	t.Run("every turn keeps the width of all", func(t *testing.T) {
+	t.Run("every page keeps the width of all", func(t *testing.T) {
 		status := llm.Status{Servers: []llm.Server{{Name: "oMLX", Live: true, Models: []llm.Model{writing("gemma-4-31B-it", 1200, 30), stalled, prefilling}}}}
-		for i := range 3 {
-			for _, column := range llmBarColumns(status, turn(i)) {
-				for _, wide := range []string{"Llama-3.2-1B 1/3", "gemma-4-31B 2/3", "Qwen3.8-27B 3/3", "PP 40% 31K/77K", "GEN 9.9K 999t/s"} {
+		var pager barPager
+		for i := range 2 {
+			for _, column := range llmBarColumns(status, &pager, turn(i))[:maxBarModels] {
+				for _, wide := range []string{"Llama-3.2-1B", "gemma-4-31B", "Qwen3.8-27B", "PP 40% 31K/77K", "GEN 9.9K 999t/s"} {
 					if !slices.Contains(column.Reserve, wide) {
 						t.Errorf("turn %d, %s: reserve %q lacks %q", i, column.Label, column.Reserve, wide)
 					}

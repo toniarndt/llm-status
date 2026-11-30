@@ -1,6 +1,7 @@
 package menubar
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"slices"
@@ -24,6 +25,10 @@ const maxRequestLines = 4
 // the network column.
 const maxBarModelNameLength = 16
 
+// maxBarProjectLength keeps a coding agent's project short, as several of them
+// often work at once.
+const maxBarProjectLength = 12
+
 // maxBarModels limits the LLM columns: macOS hides a menu bar item that does
 // not fit, so a busy server must not make it much wider.
 const maxBarModels = 2
@@ -32,23 +37,29 @@ const maxBarModels = 2
 // than fit.
 const rotateEvery = 4 * time.Second
 
-// llmBarColumns is one menu bar column per working or loading model, up to
-// maxBarModels: its name on top and what it does below (see modelActivity), or
-// "load" in yellow, ordered by what matters most (see activityRank). When more
-// models work, the columns page through all of them every rotateEvery, each
-// label with its place ("Qwen3.8-27B 3/4"). With nothing in progress there is
+// finishedHold is how long a coding agent's column stays after its turn
+// ended: its log gives the speed only then, so the column shows it briefly.
+const finishedHold = 10 * time.Second
+
+// llmBarColumns is one menu bar column per working, loading or recently
+// finished model, up to maxBarModels: its name on top and what it does below
+// (see modelActivity), "load" in yellow, or the answer a coding agent just
+// finished, ordered by what matters most (see activityRank). When more
+// models work, both columns page together every rotateEvery, followed by a
+// small column with the page ("2/3"); finished answers only fill a free column
+// and never make the columns page. With nothing in progress there is
 // one column: "LLM/–" without a loaded model, "LLM/on" when no server reports
 // live data (a loaded model may be busy) and "LLM/idle" otherwise. Without a
 // running server it is "LLM/off", so the menu bar item stays visible.
 // shortcut: with one server with and one without live data, "idle" only covers
 // the one with live data.
-func llmBarColumns(status llm.Status, now time.Time) []llmColumn {
+func llmBarColumns(status llm.Status, pager *barPager, now time.Time) []llmColumn {
 	if len(status.Servers) == 0 {
 		return []llmColumn{{Label: "LLM", Value: "off", Reserve: []string{"idle"}}}
 	}
 	var active []llm.Model
 	for _, model := range status.Models() {
-		if model.Busy() || model.Loading {
+		if model.Busy() || model.Loading || recentlyFinished(model) {
 			active = append(active, model)
 		}
 	}
@@ -62,8 +73,12 @@ func llmBarColumns(status llm.Status, now time.Time) []llmColumn {
 			return []llmColumn{{Label: "LLM", Value: "idle", Reserve: []string{"idle"}}}
 		}
 	}
-	// Stable, so models of the same rank keep their place from one update to the next.
-	slices.SortStableFunc(active, func(a, b llm.Model) int { return activityRank(b) - activityRank(a) })
+	// The request running longest first, so a new one joins at the end and the
+	// others keep their page; stable, so the rest keep their place too.
+	slices.SortStableFunc(active, func(a, b llm.Model) int {
+		return cmp.Or(activityRank(b)-activityRank(a), cmp.Compare(runningFor(b), runningFor(a)))
+	})
+	active = fillWithFinished(active)
 	columns := make([]llmColumn, len(active))
 	for i, model := range active {
 		columns[i] = modelColumn(model)
@@ -71,30 +86,90 @@ func llmBarColumns(status llm.Status, now time.Time) []llmColumn {
 	if len(columns) <= maxBarModels {
 		return columns
 	}
+	pages := (len(columns) + maxBarModels - 1) / maxBarModels
 	// Both columns keep the width of every model, so a new page does not move
-	// the rest of the menu bar.
+	// the rest of the menu bar; a last page with fewer models keeps empty ones.
 	var reserve []string
-	for i := range columns {
-		columns[i].Label += fmt.Sprintf(" %d/%d", i+1, len(columns))
-		reserve = append(reserve, columns[i].Label, columns[i].Value)
-		reserve = append(reserve, columns[i].Reserve...)
+	for _, column := range columns {
+		reserve = append(reserve, column.Label, column.Value)
+		reserve = append(reserve, column.Reserve...)
 	}
-	page := int(now.Unix() / int64(rotateEvery/time.Second))
+	page := pager.page(pages, now)
+	// A last page with fewer models shows them at the right, next to the page.
+	first := page * maxBarModels
+	empty := maxBarModels - min(maxBarModels, len(columns)-first)
 	shown := make([]llmColumn, maxBarModels)
 	for slot := range shown {
-		shown[slot] = columns[(page*maxBarModels+slot)%len(columns)]
+		if slot >= empty {
+			shown[slot] = columns[first+slot-empty]
+		}
 		shown[slot].Reserve = reserve
 	}
-	return shown
+	pageColumn := llmColumn{Label: fmt.Sprintf("%d/%d", page+1, pages), Reserve: []string{fmt.Sprintf("%d/%d", pages, pages)}}
+	return append(shown, pageColumn)
 }
 
-// modelColumn is the menu bar column of one working or loading model.
+// barLabel is the name on top of a model's column: the project of a coding
+// agent session ("app · opus-5-5" → "app"), so sessions of one model tell
+// apart (the menu names the model), otherwise the model (see barModelName).
+func barLabel(model llm.Model) string {
+	if model.Sessions > 0 {
+		project, _, _ := strings.Cut(model.Name, " · ")
+		return shortenBarName(project, maxBarProjectLength)
+	}
+	return barModelName(model.Name)
+}
+
+// runningFor is how long the model's oldest request in progress has run; 0
+// when unknown (only coding agents know it).
+func runningFor(model llm.Model) time.Duration {
+	var longest time.Duration
+	for _, generation := range model.Generations {
+		longest = max(longest, generation.Elapsed)
+	}
+	return longest
+}
+
+// fillWithFinished keeps the working models and fills the columns they leave
+// free with recently finished ones, the newest first; a finished answer never
+// makes the columns page.
+func fillWithFinished(models []llm.Model) []llm.Model {
+	working := slices.DeleteFunc(slices.Clone(models), recentlyFinished)
+	free := maxBarModels - len(working)
+	if free <= 0 {
+		return working
+	}
+	var finished []llm.Model
+	for _, model := range models {
+		if recentlyFinished(model) {
+			finished = append(finished, model)
+		}
+	}
+	slices.SortStableFunc(finished, func(a, b llm.Model) int { return cmp.Compare(a.Idle, b.Idle) })
+	return append(working, finished[:min(free, len(finished))]...)
+}
+
+// recentlyFinished reports whether a coding agent's turn ended less than
+// finishedHold ago.
+func recentlyFinished(model llm.Model) bool {
+	return !model.Busy() && !model.Loading && model.Finished.Elapsed > 0 && model.Idle < finishedHold
+}
+
+// modelColumn is the menu bar column of one working, loading or recently
+// finished model. A finished turn shows its duration and speed in plain text,
+// as it is done: "GEN 14s 92t/s", or "GEN 14s" without a speed (a short answer,
+// or Kiro, which logs no tokens).
 func modelColumn(model llm.Model) llmColumn {
-	column := llmColumn{Label: barModelName(model.Name)}
-	// A Claude Code session (the only kind with sessions) names its model only
-	// with its first answer; until then its name is just the project.
-	if model.Sessions > 0 && !strings.Contains(model.Name, " · ") {
-		column.Label = "LLM"
+	column := llmColumn{Label: barLabel(model)}
+	if recentlyFinished(model) {
+		column.Value = "GEN " + formatStall(model.Finished.Elapsed)
+		if model.Finished.Speed > 0 {
+			column.Value += " " + formatCount(model.Finished.Speed) + "t/s"
+		}
+		// "59s" covers turns up to a minute; longer ones ("12m", "1h 5m") may
+		// widen the column a little.
+		column.Reserve = []string{"GEN 59s 999t/s"}
+		return column
 	}
 	if !model.Busy() {
 		column.Value, column.Tone, column.Reserve = "load", "yellow", []string{"load"}
@@ -107,27 +182,30 @@ func modelColumn(model llm.Model) llmColumn {
 
 // activityRank orders the LLM columns: a model reading a prompt first, as that
 // keeps a reply from starting, then one writing, then one loading, then one
-// whose requests all stalled.
+// whose requests all stalled, then one whose answer just finished.
 func activityRank(model llm.Model) int {
+	if recentlyFinished(model) {
+		return 0
+	}
 	if len(model.Prefills) > 0 {
-		return 3
+		return 4
 	}
 	for _, generation := range model.Generations {
 		if !generation.Stalled() {
-			return 2
+			return 3
 		}
 	}
 	if !model.Busy() && model.Loading {
-		return 1
+		return 2
 	}
-	return 0
+	return 1
 }
 
 // modelActivity is the bottom line of the menu bar column and its tone:
 // "PP 41% 31K/77K" while the model reads a prompt ("PP 1.6K" tokens done when
 // the size is unknown, as with Ollama), "GEN 2.5K 65t/s" with the tokens written
-// so far while it writes ("GEN 2.5K" before the first speed reading; Claude Code
-// knows neither tokens nor speed yet, only the request's time so far: "GEN 42s",
+// so far while it writes ("GEN 2.5K" before the first speed reading; coding
+// agents know neither tokens nor speed yet, only the turn's time so far: "GEN 42s",
 // or "GEN –" without one), and
 // "GEN 2.5K stalled" in yellow when the request has stopped producing tokens.
 func modelActivity(model llm.Model) (string, string) {
@@ -165,23 +243,37 @@ func modelActivity(model llm.Model) (string, string) {
 }
 
 // activityReserve is the widest value modelActivity can show for the model:
-// without a token count (Claude Code, at most "GEN 59s") "GEN 999t/s", otherwise
-// "GEN 9.9K 999t/s".
-// A prompt's progress or a stall may still widen the column.
+// with just the time so far (coding agents) "GEN 59s", without a token count
+// "GEN 999t/s", otherwise "GEN 9.9K 999t/s". A prompt's progress, a stall or
+// a coding agent's turn of a minute or more ("12m", "1h 5m") may still widen
+// the column.
 func activityReserve(model llm.Model) string {
-	if len(model.Prefills) == 0 && shownGeneration(model.Generations).Tokens == 0 {
+	if len(model.Prefills) > 0 {
+		return "GEN 9.9K 999t/s"
+	}
+	generation := shownGeneration(model.Generations)
+	if generation.Elapsed > 0 && generation.Speed == 0 && generation.Tokens == 0 {
+		return "GEN 59s"
+	}
+	if generation.Tokens == 0 {
 		return "GEN 999t/s"
 	}
 	return "GEN 9.9K 999t/s"
 }
 
 // shownGeneration picks the request the menu bar follows: a working one before
-// a stalled one, then the fastest.
+// a stalled one, then the fastest, then the longest running, whose time keeps
+// counting up steadily (coding agents know no speed).
 func shownGeneration(generations []llm.Generation) llm.Generation {
 	shown := generations[0]
 	for _, generation := range generations[1:] {
-		if shown.Stalled() && !generation.Stalled() ||
-			shown.Stalled() == generation.Stalled() && generation.Speed > shown.Speed {
+		if shown.Stalled() != generation.Stalled() {
+			if shown.Stalled() {
+				shown = generation
+			}
+			continue
+		}
+		if generation.Speed > shown.Speed || generation.Speed == shown.Speed && generation.Elapsed > shown.Elapsed {
 			shown = generation
 		}
 	}
@@ -213,11 +305,16 @@ func barModelName(name string) string {
 			break
 		}
 	}
+	return shortenBarName(name, maxBarModelNameLength)
+}
+
+// shortenBarName cuts a name longer than maxLength with "…".
+func shortenBarName(name string, maxLength int) string {
 	runes := []rune(name)
-	if len(runes) <= maxBarModelNameLength {
+	if len(runes) <= maxLength {
 		return name
 	}
-	return string(runes[:maxBarModelNameLength-1]) + "…"
+	return string(runes[:maxLength-1]) + "…"
 }
 
 // tokenSeries labels a token rate like "Gen 65 t/s".
@@ -347,7 +444,7 @@ func prefillLine(prefill llm.Prefill) footerLine {
 }
 
 // generationLine: "  Gen · 412 tok · 65 t/s", or "  Gen · 42s" with just the
-// request's time so far (Claude Code). A stalled request says so in yellow
+// turn's time so far (coding agents). A stalled request says so in yellow
 // instead of its speed: "  Gen · 2.5K tok · stalled 1m".
 func generationLine(generation llm.Generation) footerLine {
 	amount := ""
@@ -366,7 +463,7 @@ func generationLine(generation llm.Generation) footerLine {
 	return line
 }
 
-// formatStall: "45s", "3m"; also the time a request has taken so far.
+// formatStall: "45s", "3m", "1h 5m"; also the time a request or turn has taken so far.
 func formatStall(pause time.Duration) string {
 	if pause < time.Minute {
 		return formatSeconds(pause.Seconds())

@@ -7,9 +7,9 @@ import (
 
 const gibibyte = 1 << 30 // model memory, counted like Activity Monitor
 
-// llmColumn is an LLM column of the menu bar: a model's name over what it does.
+// llmColumn is an LLM column of the menu bar: a model or project over what it does.
 type llmColumn struct {
-	Label string `json:"label"` // "Qwen3.8-27B", or "LLM" when no model works
+	Label string `json:"label"` // "Qwen3.8-27B", a coding agent's project, or "LLM" when no model works
 	Value string `json:"value"` // "PP 41% 31K/77K", "GEN 2.5K 65t/s", "idle"…
 	Tone  string `json:"tone,omitempty"`
 	// Reserve lists the widest texts the column can show; it keeps the width of
