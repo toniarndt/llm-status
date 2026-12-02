@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -845,5 +847,41 @@ func TestClaudeCodeReadResponseSpeed(t *testing.T) {
 				t.Errorf("generations = %+v, want one with response speed %v", model.Generations, test.want)
 			}
 		})
+	}
+}
+
+func TestClaudeLogPaths(t *testing.T) {
+	dir := t.TempDir()
+	files := []string{
+		"app/one.jsonl",
+		"app/one/subagents/agent-a.jsonl",
+		"app/one/subagents/agent-a.meta.json",
+		"app/two.jsonl",
+		"app/two/tool-results/output.txt",
+		"web/three.jsonl",
+		"notes.txt",
+	}
+	for _, file := range files {
+		path := filepath.Join(dir, file)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessions, subagentsOf, err := claudeLogPaths(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSessions := []string{filepath.Join(dir, "app/one.jsonl"), filepath.Join(dir, "app/two.jsonl"), filepath.Join(dir, "web/three.jsonl")}
+	if !slices.Equal(sessions, wantSessions) {
+		t.Errorf("sessions = %v, want %v", sessions, wantSessions)
+	}
+	wantSubagents := map[string][]string{
+		filepath.Join(dir, "app/one.jsonl"): {filepath.Join(dir, "app/one/subagents/agent-a.jsonl")},
+	}
+	if !reflect.DeepEqual(subagentsOf, wantSubagents) {
+		t.Errorf("subagents = %v, want %v", subagentsOf, wantSubagents)
 	}
 }
