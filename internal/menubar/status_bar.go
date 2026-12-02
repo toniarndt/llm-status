@@ -518,53 +518,59 @@ static void runStatusBar(void) {
 
 // Safe to call from any thread: decodes the bar JSON (statusBarTexts in Go),
 // then updates on the main thread.
+// Go's threads have no autorelease pool, so without one here every decoded
+// JSON object would stay in memory until the app quits.
 static void setStatus(const char *barJSON) {
-	NSError *error = nil;
-	NSDictionary *bar = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:barJSON length:strlen(barJSON)] options:0 error:&error];
-	if (![bar isKindOfClass:NSDictionary.class]) {
-		NSLog(@"decode menu bar: %@", error);
-		return;
+	@autoreleasepool {
+		NSError *error = nil;
+		NSDictionary *bar = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:barJSON length:strlen(barJSON)] options:0 error:&error];
+		if (![bar isKindOfClass:NSDictionary.class]) {
+			NSLog(@"decode menu bar: %@", error);
+			return;
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			updateStatus(bar);
+		});
 	}
-	dispatch_async(dispatch_get_main_queue(), ^{
-		updateStatus(bar);
-	});
 }
 
 // Safe to call from any thread: decodes the graph JSON, then redraws on the main thread.
 static void setGraph(int index, const char *json) {
-	if (index < 0 || index >= graphCount) {
-		return;
-	}
-	NSError *error = nil;
-	NSDictionary *graph = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:&error];
-	if (![graph isKindOfClass:NSDictionary.class]) {
-		NSLog(@"decode graph %d: %@", index, error);
-		return;
-	}
-	dispatch_async(dispatch_get_main_queue(), ^{
-		GraphView *view = graphViews[index];
-		view.graph = graph;
-		[view setFrameSize:view.graphSize];
-		view.needsDisplay = YES;
-		// A block with nothing to show (e.g. "Power" on a Mac without battery and energy modes) is hidden.
-		view.enclosingMenuItem.hidden = arrayOrEmpty(graph[@"series"]).count == 0 && arrayOrEmpty(graph[@"footer"]).count == 0
-			&& arrayOrEmpty(graph[@"header"]).count == 0;
-		NSMutableArray<NSString *> *parts = [NSMutableArray array];
-		for (NSDictionary *series in arrayOrEmpty(graph[@"series"])) {
-			[parts addObject:series[@"label"]];
+	@autoreleasepool {
+		if (index < 0 || index >= graphCount) {
+			return;
 		}
-		for (NSDictionary *part in arrayOrEmpty(graph[@"header"])) {
-			[parts addObject:part[@"text"]];
+		NSError *error = nil;
+		NSDictionary *graph = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:json length:strlen(json)] options:0 error:&error];
+		if (![graph isKindOfClass:NSDictionary.class]) {
+			NSLog(@"decode graph %d: %@", index, error);
+			return;
 		}
-		for (NSDictionary *line in arrayOrEmpty(graph[@"footer"])) {
-			for (NSDictionary *part in arrayOrEmpty(line[@"parts"])) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			GraphView *view = graphViews[index];
+			view.graph = graph;
+			[view setFrameSize:view.graphSize];
+			view.needsDisplay = YES;
+			// A block with nothing to show (e.g. "Power" on a Mac without battery and energy modes) is hidden.
+			view.enclosingMenuItem.hidden = arrayOrEmpty(graph[@"series"]).count == 0 && arrayOrEmpty(graph[@"footer"]).count == 0
+				&& arrayOrEmpty(graph[@"header"]).count == 0;
+			NSMutableArray<NSString *> *parts = [NSMutableArray array];
+			for (NSDictionary *series in arrayOrEmpty(graph[@"series"])) {
+				[parts addObject:series[@"label"]];
+			}
+			for (NSDictionary *part in arrayOrEmpty(graph[@"header"])) {
 				[parts addObject:part[@"text"]];
 			}
-		}
-		NSString *title = graph[@"title"];
-		NSString *text = [parts componentsJoinedByString:@", "];
-		view.accessibilityLabel = title.length > 0 ? [NSString stringWithFormat:@"%@: %@", title, text] : text;
-	});
+			for (NSDictionary *line in arrayOrEmpty(graph[@"footer"])) {
+				for (NSDictionary *part in arrayOrEmpty(line[@"parts"])) {
+					[parts addObject:part[@"text"]];
+				}
+			}
+			NSString *title = graph[@"title"];
+			NSString *text = [parts componentsJoinedByString:@", "];
+			view.accessibilityLabel = title.length > 0 ? [NSString stringWithFormat:@"%@: %@", title, text] : text;
+		});
+	}
 }
 */
 import "C"

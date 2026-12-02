@@ -89,18 +89,9 @@ func (c *claudeCode) read(context.Context) (Server, error) {
 	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
 		return Server{}, errNotInstalled
 	}
-	paths, err := filepath.Glob(filepath.Join(dir, "*", "*.jsonl"))
+	paths, subagentsOf, err := claudeLogPaths(dir)
 	if err != nil {
 		return Server{}, fmt.Errorf("claude code logs: %w", err)
-	}
-	subagentPaths, err := filepath.Glob(filepath.Join(dir, "*", "*", "subagents", "*.jsonl"))
-	if err != nil {
-		return Server{}, fmt.Errorf("claude code logs: %w", err)
-	}
-	subagentsOf := map[string][]string{} // by session log path
-	for _, path := range subagentPaths {
-		session := filepath.Dir(filepath.Dir(path)) + ".jsonl"
-		subagentsOf[session] = append(subagentsOf[session], path)
 	}
 	if c.sessions == nil {
 		c.sessions = map[string]*claudeSession{}
@@ -146,6 +137,37 @@ func (c *claudeCode) read(context.Context) (Server, error) {
 		return Server{}, errNotRunning
 	}
 	return Server{Name: "Claude Code", Live: true, Models: sessionModels(sessions, now, sessionsStatus)}, nil
+}
+
+// claudeLogPaths lists the session logs below dir and, by session log path,
+// the logs of their subagents. It reads each folder once: two globs over the
+// same tree checked every log a second time, on every poll.
+func claudeLogPaths(dir string) (sessions []string, subagentsOf map[string][]string, err error) {
+	projects, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	subagentsOf = map[string][]string{}
+	for _, project := range projects {
+		projectDir := filepath.Join(dir, project.Name())
+		// A folder that is gone or unreadable only loses its own sessions.
+		entries, _ := os.ReadDir(projectDir)
+		for _, entry := range entries {
+			path := filepath.Join(projectDir, entry.Name())
+			if strings.HasSuffix(entry.Name(), ".jsonl") {
+				sessions = append(sessions, path)
+				continue
+			}
+			// Most sessions have no subagents and so no such folder.
+			subagents, _ := os.ReadDir(filepath.Join(path, "subagents"))
+			for _, subagent := range subagents {
+				if strings.HasSuffix(subagent.Name(), ".jsonl") {
+					subagentsOf[path+".jsonl"] = append(subagentsOf[path+".jsonl"], filepath.Join(path, "subagents", subagent.Name()))
+				}
+			}
+		}
+	}
+	return sessions, subagentsOf, nil
 }
 
 // readLog reads the new lines of one log, unless it was last written before
