@@ -27,19 +27,21 @@ const omlxActivityJSON = `{"active_models": {"memory_pressure": {"enabled": true
 	 "is_loading": false, "waiting_requests": 1, "idle_seconds": 5.0, "ttl_remaining_seconds": null,
 	 "prefilling": [{"request_id": "a", "processed": 500, "total": 1000, "speed": 6800.5, "eta": 0.1,
 	                 "phase": "prefill", "prompt_tokens": 3000, "cached_tokens": 2000}],
-	 "generating": [{"request_id": "b", "generated_tokens": 412, "tokens_per_second": 65.2},
+	 "generating": [{"request_id": "b", "generated_tokens": 412, "tokens_per_second": 65.2,
+	                 "elapsed_seconds": 12.5, "prompt_tokens": 9000},
 	                {"request_id": "c", "generated_tokens": 1, "tokens_per_second": null}]},
 	{"id": "bge-m3", "actual_size": 0, "estimated_size": 1192331919, "is_loading": false,
 	 "waiting_requests": 0, "idle_seconds": 606.1, "ttl_remaining_seconds": 120,
 	 "prefilling": [], "generating": []}
 ]}}`
 
-const omlxStatusJSON = `{"version": "0.8.4", "model_memory_used": 19585636331, "model_memory_max": 33285996544,
+const omlxStatusJSON = `{"version": "0.8.4", "active_requests": 4, "model_memory_used": 19585636331, "model_memory_max": 33285996544,
 	"total_prompt_tokens": 2891739, "total_completion_tokens": 220174, "total_cached_tokens": 165205,
 	"cache_efficiency": 5.7, "avg_prefill_tps": 6815.7, "avg_generation_tps": 65.5}`
 
 func TestOMLXRead(t *testing.T) {
 	const key = "test-key"
+	modelLists := 0
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+key {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -50,6 +52,9 @@ func TestOMLXRead(t *testing.T) {
 			fmt.Fprint(w, omlxStatusJSON)
 		case "/admin/api/activity":
 			fmt.Fprint(w, omlxActivityJSON)
+		case "/v1/models":
+			modelLists++
+			fmt.Fprint(w, `{"data": [{"id": "Qwen3.8-27B", "max_model_len": 32768}]}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -91,9 +96,30 @@ func TestOMLXRead(t *testing.T) {
 	if p := busy.Prefills[0]; p.Processed != 2500 || p.Total != 3000 || p.Speed != 6800.5 {
 		t.Errorf("prefill = %+v, want 2500/3000", p)
 	}
+	// One request is counted that no model lists (a short prompt being read).
+	if server.Requests != 4 {
+		t.Errorf("Requests = %d, want 4", server.Requests)
+	}
+	if elapsed := busy.Generations[0].Elapsed; elapsed != 12500*time.Millisecond {
+		t.Errorf("Elapsed = %v, want 12.5s", elapsed)
+	}
+	// The largest request: 9000 prompt tokens and the 412 written so far.
+	if busy.Context != 9412 || busy.ContextLimit != 32768 {
+		t.Errorf("context = %d/%d, want 9412/32768", busy.Context, busy.ContextLimit)
+	}
 	idle := server.Models[1]
 	if idle.Size != 1192331919 || idle.Idle.Round(time.Second) != 606*time.Second || idle.ExpiresIn != 2*time.Minute {
 		t.Errorf("idle model = %+v", idle)
+	}
+	// bge-m3 is not in the list; it must not make every poll ask again.
+	if idle.Context != 0 || idle.ContextLimit != 0 {
+		t.Errorf("idle context = %d/%d, want 0/0", idle.Context, idle.ContextLimit)
+	}
+	if _, err := o.read(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if modelLists != 1 {
+		t.Errorf("/v1/models asked %d times in two polls, want 1", modelLists)
 	}
 
 	t.Run("wrong key", func(t *testing.T) {

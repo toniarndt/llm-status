@@ -81,6 +81,16 @@ func TestLLMBarColumns(t *testing.T) {
 		// Without live data a loaded model may be busy, so it must not claim "idle".
 		{"no live data", llm.Status{Servers: []llm.Server{{Name: "Ollama", Models: []llm.Model{{Name: "a"}}}}}, []string{"LLM/on/"}},
 		{"idle", server(llm.Model{Name: "a"}), []string{"LLM/idle/"}},
+		// oMLX lists no activity while it reads a short prompt, only a request.
+		{"request no model reports", llm.Status{Servers: []llm.Server{{Name: "oMLX", Live: true, Requests: 1, Models: []llm.Model{{Name: "a"}}}}},
+			[]string{"LLM/busy/green"}},
+		{"request no model reports next to a working model", llm.Status{Servers: []llm.Server{{Name: "oMLX", Live: true, Requests: 2,
+			Models: []llm.Model{writing("a", 10, 5), {Name: "b"}}}}}, []string{"a/GEN 10 5t/s/green"}},
+		// oMLX knows how long a request runs, so it is ordered like a coding agent's turn.
+		{"local request running longer than a session", server(
+			llm.Model{Name: "app · opus-5-5", Sessions: 1, Generations: []llm.Generation{{Elapsed: 42 * time.Second}}},
+			llm.Model{Name: "qwen", Generations: []llm.Generation{{Tokens: 900, Speed: 30, Elapsed: 2 * time.Minute}}},
+		), []string{"qwen/GEN 900 30t/s/green", "app/GEN 42s/green"}},
 		{"loading", server(llm.Model{Name: "Qwen3.8-27B-oQ4e-mtp", Loading: true}), []string{"Qwen3.8-27B/load/yellow"}},
 		{"tokens and speed of the fastest request", server(llm.Model{Name: "Qwen3.8-27B-oQ4e-mtp", Generations: []llm.Generation{
 			{Tokens: 80, Speed: 20}, {Tokens: 2509, Speed: 65.4},
@@ -333,6 +343,16 @@ func TestNewLLMGraph(t *testing.T) {
 		line := graph.Footer[1]
 		if lineText(line) != "  Gen · 2.5K tok · stalled 1m" || line.Parts[0].Tone != "green" || line.Parts[2].Tone != "yellow" {
 			t.Errorf("line = %q, tones %+v; want \"  Gen · 2.5K tok · stalled 1m\" with a green label and yellow stall", lineText(line), line.Parts)
+		}
+	})
+	// A local model shows how full its context is while a request runs.
+	t.Run("context with its limit", func(t *testing.T) {
+		status := llm.Status{Servers: []llm.Server{{Name: "oMLX", Live: true, Models: []llm.Model{{Name: "qwen",
+			Context: 9412, ContextLimit: 32768, Generations: []llm.Generation{{Tokens: 412, Speed: 65, Elapsed: 12 * time.Second}}}}}}}
+		graph := newLLMGraph(newHistory(), newHistory(), status)
+		want := []string{"qwen · ctx 9.4K/33K · busy", "  Gen · 412 tok · 65 t/s · 12s"}
+		if texts := llmFooterTexts(graph); len(texts) < 2 || !slices.Equal(texts[:2], want) {
+			t.Errorf("footer = %q, want it to start with %q", texts, want)
 		}
 	})
 	t.Run("no model loaded", func(t *testing.T) {

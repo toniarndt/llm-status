@@ -14,12 +14,17 @@ import (
 )
 
 // omlx reads an oMLX server (github.com/jundot/omlx). /api/status has the
-// session totals, /admin/api/activity the live prefill and generation rows.
-// Both accept the server's API key, which is read from its settings.json.
+// session totals, /admin/api/activity the live prefill and generation rows,
+// /v1/models the context limits. All accept the server's API key, which is
+// read from its settings.json.
 type omlx struct {
 	client *http.Client
 	// settingsPath returns the settings.json to read; replaced in tests.
 	settingsPath func() (string, error)
+	// contextLimits is each model's context limit, asked once per model.
+	// shortcut: a limit changed in oMLX shows after a restart of llm-status;
+	// ask on every poll if that matters.
+	contextLimits map[string]int
 }
 
 func newOMLX() *omlx {
@@ -89,6 +94,7 @@ func (o *omlx) config() (baseURL, apiKey string, err error) {
 
 type omlxStatus struct {
 	Version           string  `json:"version"`
+	ActiveRequests    int     `json:"active_requests"`
 	ModelMemoryUsed   uint64  `json:"model_memory_used"`
 	ModelMemoryMax    *uint64 `json:"model_memory_max"`
 	TotalPromptTokens uint64  `json:"total_prompt_tokens"`
@@ -124,8 +130,10 @@ type omlxActivity struct {
 			} `json:"prefilling"`
 			Generating []struct {
 				Tokens         int      `json:"generated_tokens"`
+				PromptTokens   int      `json:"prompt_tokens"`
 				Speed          *float64 `json:"tokens_per_second"`
 				SinceLastToken *float64 `json:"last_activity_age_seconds"`
+				Elapsed        float64  `json:"elapsed_seconds"`
 			} `json:"generating"`
 		} `json:"models"`
 	} `json:"active_models"`
@@ -144,13 +152,54 @@ func (o *omlx) read(ctx context.Context) (Server, error) {
 	if err := getJSON(ctx, o.client, baseURL+"/admin/api/activity", apiKey, &activity); err != nil {
 		return Server{}, fmt.Errorf("oMLX activity: %w", err)
 	}
-	return omlxServer(status, activity), nil
+	server := omlxServer(status, activity)
+	if err := o.setContextLimits(ctx, baseURL, apiKey, server.Models); err != nil {
+		return Server{}, err
+	}
+	return server, nil
+}
+
+type omlxModels struct {
+	Data []struct {
+		ID          string `json:"id"`
+		MaxModelLen int    `json:"max_model_len"`
+	} `json:"data"`
+}
+
+// setContextLimits fills in each model's context limit, asking the server
+// only when a model shows up for the first time.
+func (o *omlx) setContextLimits(ctx context.Context, baseURL, apiKey string, models []Model) error {
+	known := true
+	for _, model := range models {
+		_, ok := o.contextLimits[model.Name]
+		known = known && ok
+	}
+	if !known {
+		var listed omlxModels
+		if err := getJSON(ctx, o.client, baseURL+"/v1/models", apiKey, &listed); err != nil {
+			return fmt.Errorf("oMLX models: %w", err)
+		}
+		limits := make(map[string]int)
+		// A model the list leaves out keeps 0, so it is not asked for again.
+		for _, model := range models {
+			limits[model.Name] = 0
+		}
+		for _, model := range listed.Data {
+			limits[model.ID] = model.MaxModelLen
+		}
+		o.contextLimits = limits
+	}
+	for i := range models {
+		models[i].ContextLimit = o.contextLimits[models[i].Name]
+	}
+	return nil
 }
 
 func omlxServer(status omlxStatus, activity omlxActivity) Server {
 	server := Server{
 		Name:               strings.TrimSpace("oMLX " + status.Version),
 		Live:               true,
+		Requests:           status.ActiveRequests,
 		MemoryUsed:         status.ModelMemoryUsed,
 		HasTotals:          true,
 		PromptTokens:       status.TotalPromptTokens,
@@ -185,9 +234,11 @@ func omlxServer(status omlxStatus, activity omlxActivity) Server {
 				prefill.ETA = *p.ETA
 			}
 			model.Prefills = append(model.Prefills, prefill)
+			model.Context = max(model.Context, p.PromptTokens)
 		}
 		for _, g := range m.Generating {
-			generation := Generation{Tokens: g.Tokens}
+			generation := Generation{Tokens: g.Tokens, Elapsed: time.Duration(g.Elapsed * float64(time.Second))}
+			model.Context = max(model.Context, g.PromptTokens+g.Tokens)
 			if g.Speed != nil {
 				generation.Speed = *g.Speed
 			}

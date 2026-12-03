@@ -56,9 +56,10 @@ type Generation struct {
 	// the request hangs, e.g. its client stopped reading or memory runs out.
 	SinceLastToken time.Duration
 	// Time since the turn started (the user's prompt, tool calls included),
-	// or in Model.Finished the turn's whole duration; 0 when unknown. Only the
+	// or in Model.Finished the turn's whole duration; 0 when unknown. The
 	// coding agents (Claude Code, Codex, Kiro) set it, as their logs give
-	// neither tokens nor speed until the answer is done.
+	// neither tokens nor speed until the answer is done; oMLX sets the time
+	// since the request started.
 	Elapsed time.Duration
 	// Speed of the newest long response in the coding agent's turn in progress
 	// (Claude Code), known after each response; 0 before the first one.
@@ -86,8 +87,10 @@ type Model struct {
 	ExpiresIn   time.Duration // time until the server unloads it; 0 when unknown
 	LastSpeed   float64       // tokens per second of the last answer while idle (Claude Code); 0 when unknown
 	Sessions    int           // Claude Code sessions shown as this model; 0 for other servers
-	Context     int           // tokens in the context of the session answered last (Claude Code); 0 when unknown
-	Credits     float64       // Kiro credits used by the sessions shown as this model; 0 for other servers
+	Context     int           // tokens in the context of the session answered last (Claude Code) or of the largest request in progress (oMLX); 0 when unknown
+	// ContextLimit is the most tokens the model's context holds (oMLX); 0 when unknown.
+	ContextLimit int
+	Credits      float64 // Kiro credits used by the sessions shown as this model; 0 for other servers
 	// Finished is the turn that ended last, while idle (coding agents only):
 	// Elapsed is its duration, Speed its own speed or 0 when too short to
 	// measure or unknown. Zero when unknown or busy.
@@ -101,9 +104,13 @@ func (m Model) Busy() bool {
 
 // Server is the state of one LLM server.
 type Server struct {
-	Name        string // "oMLX 0.8.4", "Ollama"
-	Live        bool   // reports live requests and speeds; Ollama only through its llama.cpp runners
-	Models      []Model
+	Name   string // "oMLX 0.8.4", "Ollama"
+	Live   bool   // reports live requests and speeds; Ollama only through its llama.cpp runners
+	Models []Model
+	// Requests is how many requests the server works on, including ones no
+	// model reports yet (oMLX lists no activity while it reads a short
+	// prompt); 0 when idle or unknown.
+	Requests    int
 	MemoryUsed  uint64 // bytes taken by models
 	MemoryLimit uint64 // 0 when unlimited or unknown
 	// MemoryPressure is the server's own verdict on its model memory: "" or
@@ -137,6 +144,16 @@ func (s Status) Models() []Model {
 func (s Status) Live() bool {
 	for _, server := range s.Servers {
 		if server.Live {
+			return true
+		}
+	}
+	return false
+}
+
+// Working reports whether any server works on a request.
+func (s Status) Working() bool {
+	for _, server := range s.Servers {
+		if server.Requests > 0 {
 			return true
 		}
 	}
