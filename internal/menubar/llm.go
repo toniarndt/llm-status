@@ -48,8 +48,10 @@ const finishedHold = 10 * time.Second
 // models work, both columns page together every rotateEvery, followed by a
 // small column with the page ("2/3"); finished answers only fill a free column
 // and never make the columns page. With nothing in progress there is
-// one column: "LLM/–" without a loaded model, "LLM/on" when no server reports
-// live data (a loaded model may be busy) and "LLM/idle" otherwise. Without a
+// one column: "LLM/busy" when a server works on a request no model reports
+// (oMLX reading a short prompt), "LLM/–" without a loaded model, "LLM/on" when
+// no server reports live data (a loaded model may be busy) and "LLM/idle"
+// otherwise. Without a
 // running server it is "LLM/off", so the menu bar item stays visible.
 // shortcut: with one server with and one without live data, "idle" only covers
 // the one with live data.
@@ -65,6 +67,8 @@ func llmBarColumns(status llm.Status, pager *barPager, now time.Time) []llmColum
 	}
 	if len(active) == 0 {
 		switch {
+		case status.Working():
+			return []llmColumn{{Label: "LLM", Value: "busy", Tone: "green", Reserve: []string{"idle", "busy"}}}
 		case len(status.Models()) == 0:
 			return []llmColumn{{Label: "LLM", Value: "–", Reserve: []string{"idle"}}}
 		case !status.Live():
@@ -378,7 +382,11 @@ func modelLines(model llm.Model) []footerLine {
 		head.Parts = append(head.Parts, footerPart{Text: formatGB(model.Size)})
 	}
 	if model.Context > 0 {
-		head.Parts = append(head.Parts, footerPart{Text: "ctx " + formatCount(float64(model.Context))})
+		context := "ctx " + formatCount(float64(model.Context))
+		if model.ContextLimit > 0 {
+			context += "/" + formatCount(float64(model.ContextLimit))
+		}
+		head.Parts = append(head.Parts, footerPart{Text: context})
 	}
 	if model.LastSpeed > 0 && !model.Busy() {
 		head.Parts = append(head.Parts, footerPart{Text: formatCount(model.LastSpeed) + " t/s"})
